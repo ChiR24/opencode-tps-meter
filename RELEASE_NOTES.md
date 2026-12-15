@@ -1,3 +1,19 @@
+## v0.4.3 — v2 sidebar clears finished subagents
+
+The v2 sidebar Throughput panel now clears finished subagents instead of keeping old rows,
+matching the footer.
+
+### Fixed
+
+- **The v2 sidebar drops finished subagents** (#17, @cardin). A child stays in the Throughput
+  panel while it is running or for ~4s after its last token, then disappears. The panel hides
+  once no subagent qualifies.
+- **Running children stay visible through long tool calls** without keeping a timer polling the
+  host; finished children age out on their own, and a hidden panel re-checks status when a
+  session starts or settles.
+- **Opening a finished child keeps main's rate visible.** The selected child and root remain in
+  the panel while the footer shows that child.
+
 ## v0.4.2 — TTFT in the footer, dashboard escape, cache rounding
 
 Time to first token can now sit in the compact footer, the dashboard closes with Escape, and
