@@ -424,10 +424,10 @@ function SidebarPanel(props: {
   /**
    * Heartbeat for the recency filter. Finished subagents must disappear after ~4s, but
    * nothing republishes once every stream is quiet. The interval exists only while a
-   * child can age out on its own: root and the selected session are retained indefinitely,
-   * so they need no timer. A child that starts running again is picked up by
-   * `statusRevision` (bumped on execution events), and token publishes update the rows
-   * directly.
+   * child can age out on its own: root, the selected session, and running children are
+   * retained indefinitely, so they need no timer. A child whose execution settles is
+   * picked up by `statusRevision` (bumped on execution events), and token publishes
+   * update the rows directly.
    */
   const [tick, setTick] = createSignal(0);
 
@@ -474,7 +474,7 @@ function SidebarPanel(props: {
   });
 
   const hasExpiringSubagents = createMemo(() =>
-    rows().some((row) => !row.isRoot && row.id !== props.input.sessionID)
+    rows().some((row) => !row.isRoot && row.id !== props.input.sessionID && !row.running)
   );
   createEffect(() => {
     if (!hasExpiringSubagents()) {

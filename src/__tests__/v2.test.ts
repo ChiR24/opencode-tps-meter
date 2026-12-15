@@ -1503,10 +1503,11 @@ describe("v2 optional surfaces", () => {
 
     const handlers = new Map<string, (event: unknown) => void>();
     const claims: Array<{ render: (input: unknown) => unknown; append?: string }> = [];
+    let statusCalls = 0;
     const [rootStatus, setRootStatus] = createSignal("running");
     const [childStatus, setChildStatus] = createSignal("running");
-    // Deliberately non-reactive: the hidden sidebar must still notice a plain status
-    // change through its heartbeat.
+    // Deliberately non-reactive: while the panel is visible the heartbeat polls it, but
+    // once hidden only an execution event makes the panel re-check status.
     const quietStatus = { value: "idle" };
     const [selectedSession, setSelectedSession] = createSignal("root");
     const statuses = new Map<string, () => string>([
@@ -1538,8 +1539,10 @@ describe("v2 optional surfaces", () => {
           root: () => "root",
           family: () => ["root", "child", "quiet"],
           cost: () => 0,
-          status: (id: string) =>
-            id === "quiet" ? quietStatus.value : (statuses.get(id)?.() ?? "idle"),
+          status: (id: string) => {
+            statusCalls += 1;
+            return id === "quiet" ? quietStatus.value : (statuses.get(id)?.() ?? "idle");
+          },
         },
       },
       ui: {
@@ -1630,11 +1633,14 @@ describe("v2 optional surfaces", () => {
       expect(revived).toContain("Throughput");
       expect(revived.match(/general/g)?.length).toBe(2);
 
-      // A child inside a long tool call keeps its row past the linger window.
+      // A child inside a long tool call keeps its row past the linger window without
+      // keeping the heartbeat alive: running rows are already retained by status.
+      const callsBeforeLongTool = statusCalls;
       setSystemTime(new Date(base + 10_000));
       await delay(800);
       await setup.flush();
       expect(setup.captureCharFrame().match(/general/g)?.length).toBe(2);
+      expect(statusCalls).toBe(callsBeforeLongTool);
 
       // Opening a finished child must keep the panel visible: the footer now renders
       // that child, so the sidebar is where main's rate remains visible.
