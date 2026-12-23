@@ -1,3 +1,42 @@
+## v0.5.0 — OpenCode Desktop, a purple tier, readings that hold still
+
+The meter now runs in OpenCode Desktop too, very fast output can have a color of its own, and the
+reading holds still while tools run.
+
+### Added
+
+- **OpenCode Desktop (experimental).** The message box shows the live speed, average and token
+  count, with the cache hit rates on hover. The last reading stays after a reply ends and after
+  the app restarts. It is the same package: Desktop asks you to enable it once.
+- **A purple tier for very fast output** (#18, @FoolvioAI). Set `extremeTpsThreshold` to the speed
+  it should start at.
+
+### Fixed
+
+- **No more red 0.0 while a tool runs.** When the model writes a tool call or waits for the tool,
+  the reading holds its average and dims.
+- **The footer no longer goes blank between messages.** It could disappear, and the session
+  cache rate start over, when OpenCode reloaded its plugins.
+- **A long command no longer makes a short step look slow.**
+- **The dashboard counts each reply once**, however many terminals are open, and no longer
+  lists sessions that died as live.
+- **`/tps detail` describes the chat on screen**, not every chat that terminal has seen.
+- **Tool time counts tools that run side by side once**, and an aborted reply is marked as such.
+
+### Changed
+
+- **The live speed follows changes twice as fast.** It now averages the last half second instead of
+  a full one. For the steadier reading of before, set `rollingWindowMs` to `1000`.
+- **A pause in the stream is dimmed instead of red.** Red now only means slow writing.
+- **Less work in the background.** The plugin no longer counts text inside OpenCode's server, and
+  the package is about half the size.
+
+### Notes
+
+- New config option: `extremeTpsThreshold` (off by default), env `TPS_METER_EXTREME_TPS_THRESHOLD`.
+- On Desktop, settings go in the plugin's `options` in the global `opencode.json`.
+- The `format` option never changed anything and is gone.
+
 ## v0.4.3 — v2 sidebar clears finished subagents
 
 The v2 sidebar Throughput panel now clears finished subagents instead of keeping old rows,
