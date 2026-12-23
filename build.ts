@@ -1,6 +1,31 @@
 import solidTransformPlugin from "@opentui/solid/bun-plugin";
 import path from "path";
 
+/**
+ * OpenCode Desktop runs its half in a script VM without Node or the DOM, so it is one
+ * self-contained CommonJS file; the host supplies the two modules left out here.
+ */
+export const desktopBundle = {
+  entrypoints: [path.join(import.meta.dir, "src", "desktop", "init.ts")],
+  format: "cjs",
+  target: "node",
+  external: ["@opencode/plugin", "@opencode/ui"],
+} as const;
+
+/**
+ * The manifest Desktop finds the plugin through. Its version is the package's, so one version
+ * bump releases the terminal and desktop halves together.
+ */
+export function desktopManifest(pkg: { name: string; version: string }): string {
+  return `id = "${pkg.name}"
+name = "TPS Meter"
+version = "${pkg.version}"
+contract = "1.22"
+description = "Live tokens per second in the message box toolbar"
+entry = "desktop/init.js"
+`;
+}
+
 async function build(): Promise<void> {
   const srcDir = path.join(import.meta.dir, "src");
   const outDir = path.join(import.meta.dir, "dist");
@@ -96,6 +121,15 @@ async function build(): Promise<void> {
   await Bun.write(distPkgPath, JSON.stringify({ type: "commonjs" }, null, 2));
   console.log("✓ Created dist/package.json with type: commonjs");
 
+  const desktopResult = await Bun.build({ ...desktopBundle, outdir: path.join(outDir, "desktop") });
+  if (!desktopResult.success) {
+    console.error("Desktop build failed:", desktopResult.logs);
+    process.exit(1);
+  }
+  const pkg = await Bun.file(path.join(import.meta.dir, "package.json")).json();
+  await Bun.write(path.join(outDir, "plugin.toml"), desktopManifest(pkg));
+  console.log("✓ Built the OpenCode Desktop plugin");
+
   // Generate type declarations using tsc
   const tscProcess = Bun.spawn(["bunx", "tsc", "--emitDeclarationOnly", "--declaration", "--outDir", "dist"], {
     cwd: import.meta.dir,
@@ -116,6 +150,7 @@ async function build(): Promise<void> {
   console.log("  - dist/tui.mjs (TUI plugin)");
   console.log("  - dist/v2/server.mjs (server half on its own)");
   console.log("  - dist/v2/tui.mjs (TUI half on its own)");
+  console.log("  - dist/plugin.toml + dist/desktop/init.js (OpenCode Desktop plugin)");
   console.log("  - dist/index.d.ts (TypeScript declarations)");
   console.log("  - dist/tui.d.ts (TUI declarations)");
 }
