@@ -19,6 +19,7 @@ const stableEnv = {
   TPS_METER_ENABLE_COLOR_CODING: "false",
   TPS_METER_SLOW_TPS_THRESHOLD: "10",
   TPS_METER_FAST_TPS_THRESHOLD: "50",
+  TPS_METER_EXTREME_TPS_THRESHOLD: "Infinity",
 } as const;
 
 const originalEnv = new Map<keyof typeof stableEnv, string | undefined>();
@@ -1036,6 +1037,51 @@ describe("v2 theme normalization", () => {
     };
 
     expect(colorForSnapshot(theme, config, snapshot)).toBe(warning);
+  });
+
+  it("turns purple above extremeTpsThreshold, and stays green there when it is unset", async () => {
+    const { ensureSolidTransformPlugin } = await import("@opentui/solid/bun-plugin");
+    ensureSolidTransformPlugin();
+
+    const { normalizeTheme, colorForSnapshot } = await import("../v2/tui.js");
+    const { RGBA } = await import("@opentui/core");
+
+    const error = RGBA.fromInts(255, 0, 0, 255);
+    const warning = RGBA.fromInts(255, 255, 0, 255);
+    const success = RGBA.fromInts(0, 255, 0, 255);
+    const themeWithText = (base: unknown) =>
+      normalizeTheme(() => ({
+        text: {
+          base,
+          feedback: { error: { base: error }, warning: { base: warning }, success: { base: success } },
+        },
+      }) as never);
+    const darkTheme = themeWithText(RGBA.fromInts(238, 238, 238, 255));
+    const lightTheme = themeWithText(RGBA.fromInts(26, 26, 26, 255));
+    const colorAt = (
+      options: Parameters<typeof loadConfigSync>[0],
+      instantTps: number,
+      theme = darkTheme
+    ) => colorForSnapshot(theme, loadConfigSync(options), { active: true, instantTps });
+
+    // The tiers asked for in issue #18.
+    const tiers = {
+      enableColorCoding: true,
+      slowTpsThreshold: 50,
+      fastTpsThreshold: 100,
+      extremeTpsThreshold: 250,
+    };
+    expect(colorAt(tiers, 30)).toBe(error);
+    expect(colorAt(tiers, 75)).toBe(warning);
+    expect(colorAt(tiers, 150)).toBe(success);
+    expect(colorAt(tiers, 250)).toBe(success);
+    // A lighter shade on dark themes, a darker one on light themes.
+    expect(colorAt(tiers, 251)).toBe("#a78bfa");
+    expect(colorAt(tiers, 251, lightTheme)).toBe("#7c3aed");
+    expect(colorAt(tiers, 251, themeWithText(undefined))).toBe("#a78bfa");
+
+    expect(colorAt({ ...tiers, extremeTpsThreshold: undefined }, 5000)).toBe(success);
+    expect(colorAt({ ...tiers, enableColorCoding: false }, 5000)).toBe(darkTheme.text.default);
   });
 
   it("re-reads the theme through the getter, so a theme switch recolors the meter", async () => {

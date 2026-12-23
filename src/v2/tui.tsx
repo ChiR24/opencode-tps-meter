@@ -21,7 +21,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { AGGREGATE_TICK_INTERVAL_MS } from "../constants.js";
 import { defaultConfig, loadConfigSync } from "../config.js";
-import { formatCacheHit, formatMeterText, formatSessionCacheHit } from "../format.js";
+import { extremeTpsColor, formatCacheHit, formatMeterText, formatSessionCacheHit } from "../format.js";
 import type { Config } from "../types.js";
 import {
   aggregateReading,
@@ -166,7 +166,7 @@ export function colorForSnapshot(
   theme: V2ResolvedTheme,
   config: Config,
   reading: { readonly active: boolean; readonly instantTps: number }
-): V2Rgba {
+): V2Rgba | string {
   if (!reading.active) {
     return theme.text.subdued;
   }
@@ -175,6 +175,9 @@ export function colorForSnapshot(
   }
   if (reading.instantTps < config.slowTpsThreshold) {
     return theme.text.feedback.error.default;
+  }
+  if (reading.instantTps > config.extremeTpsThreshold) {
+    return extremeTpsColor(theme.text.default);
   }
   if (reading.instantTps > config.fastTpsThreshold) {
     return theme.text.feedback.success.default;

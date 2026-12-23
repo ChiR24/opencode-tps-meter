@@ -99,6 +99,21 @@ export function formatElapsedTime(ms: number): string {
 }
 
 /**
+ * Colour of the "extreme" (purple) tier.
+ *
+ * Not taken from the theme, unlike the other tiers: v1 exposes no purple, about a third of v2's
+ * built-in themes have none, and `accent` is the warning orange in OpenCode's default light
+ * theme. No single shade reads well on both dark and light backgrounds, so the theme's text
+ * decides: light text (channels summing above half) means a dark background. A theme that
+ * resolves no text colour gets the shade for dark backgrounds.
+ */
+export function extremeTpsColor(
+  text: { readonly r: number; readonly g: number; readonly b: number } | undefined
+): string {
+  return text && text.r + text.g + text.b <= 1.5 ? "#7c3aed" : "#a78bfa";
+}
+
+/**
  * Renders the meter line.
  *
  * While streaming, the leading figure is the rolling instantaneous rate; once the turn

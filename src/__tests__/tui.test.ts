@@ -15,6 +15,7 @@ const stableEnv = {
   TPS_METER_ENABLE_COLOR_CODING: "false",
   TPS_METER_SLOW_TPS_THRESHOLD: "10",
   TPS_METER_FAST_TPS_THRESHOLD: "50",
+  TPS_METER_EXTREME_TPS_THRESHOLD: "Infinity",
 } as const;
 
 const originalEnv = new Map<keyof typeof stableEnv, string | undefined>();
@@ -901,6 +902,64 @@ describe("TUI plugin", () => {
     const falling = await liveTps();
     expect(falling).toBeGreaterThan(0);
     expect(falling).toBeLessThan(live);
+
+    view.renderer.destroy();
+    for (const callback of disposeCallbacks) {
+      await callback();
+    }
+  });
+
+  it("paints a live rate above extremeTpsThreshold purple", async () => {
+    // Any live rate clears these. The long window keeps the rate from decaying to zero if a
+    // busy machine renders late.
+    process.env.TPS_METER_ENABLE_COLOR_CODING = "true";
+    process.env.TPS_METER_SLOW_TPS_THRESHOLD = "0";
+    process.env.TPS_METER_FAST_TPS_THRESHOLD = "1";
+    process.env.TPS_METER_EXTREME_TPS_THRESHOLD = "2";
+    process.env.TPS_METER_ROLLING_WINDOW_MS = "30000";
+    const { disposeCallbacks, handlers, slotPlugin, testRender, theme } = await createHarness();
+    const { RGBA } = await import("@opentui/core");
+
+    handlers.get("message.updated")?.({
+      type: "message.updated",
+      properties: {
+        sessionID: "session-extreme",
+        info: {
+          id: "message-extreme",
+          sessionID: "session-extreme",
+          role: "assistant",
+          time: { created: Date.now() },
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        },
+      },
+    });
+    const chunk = () =>
+      handlers.get("message.part.delta")?.({
+        type: "message.part.delta",
+        properties: {
+          sessionID: "session-extreme",
+          messageID: "message-extreme",
+          partID: "part-1",
+          field: "text",
+          delta: "abcd".repeat(10),
+        },
+      });
+    chunk();
+    await delay(100);
+    chunk();
+
+    const slot = slotPlugin?.slots.session_prompt_right;
+    const view = await testRender(() => slot?.({ theme }, { session_id: "session-extreme" }), {
+      width: 80,
+      height: 5,
+    });
+    await view.flush();
+    const span = view
+      .captureSpans()
+      .lines.flatMap((line) => line.spans)
+      .find((s) => s.text.includes("TPS"));
+    // The harness theme's text is white, so this is the shade for dark backgrounds.
+    expect(span?.fg.toInts()).toEqual(RGBA.fromHex("#a78bfa").toInts());
 
     view.renderer.destroy();
     for (const callback of disposeCallbacks) {

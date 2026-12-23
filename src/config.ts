@@ -45,6 +45,7 @@ export const defaultConfig: Config = {
   enableColorCoding: false,
   slowTpsThreshold: DEFAULT_SLOW_TPS_THRESHOLD,
   fastTpsThreshold: DEFAULT_FAST_TPS_THRESHOLD,
+  extremeTpsThreshold: Infinity,
 };
 
 /**
@@ -129,6 +130,15 @@ function mergeConfig(partial: Partial<Config>, defaults: Config): Config {
     fastTpsThreshold = defaults.fastTpsThreshold;
   }
 
+  let extremeTpsThreshold = isNumber(partial.extremeTpsThreshold)
+    ? clamp(partial.extremeTpsThreshold, 0, 10000)
+    : defaults.extremeTpsThreshold;
+
+  // At or below fast, the purple tier would swallow the green one
+  if (extremeTpsThreshold <= fastTpsThreshold) {
+    extremeTpsThreshold = defaults.extremeTpsThreshold;
+  }
+
   return {
     enabled: isBoolean(partial.enabled) ? partial.enabled : defaults.enabled,
     toastFallback: isBoolean(partial.toastFallback)
@@ -173,6 +183,7 @@ function mergeConfig(partial: Partial<Config>, defaults: Config): Config {
       : defaults.enableColorCoding,
     slowTpsThreshold,
     fastTpsThreshold,
+    extremeTpsThreshold,
   };
 }
 
@@ -226,6 +237,7 @@ function loadConfigFile(filePath: string): Partial<Config> | null {
  * - TPS_METER_ENABLE_COLOR_CODING (boolean: true/false)
  * - TPS_METER_SLOW_TPS_THRESHOLD (number)
  * - TPS_METER_FAST_TPS_THRESHOLD (number)
+ * - TPS_METER_EXTREME_TPS_THRESHOLD (number)
  *
  * @returns {Partial<Config>} - Configuration values from environment
  */
@@ -311,6 +323,11 @@ function loadEnvConfig(): Partial<Config> {
   if (process.env.TPS_METER_FAST_TPS_THRESHOLD !== undefined) {
     const val = parseFloat(process.env.TPS_METER_FAST_TPS_THRESHOLD);
     if (!isNaN(val)) envConfig.fastTpsThreshold = val;
+  }
+
+  if (process.env.TPS_METER_EXTREME_TPS_THRESHOLD !== undefined) {
+    const val = parseFloat(process.env.TPS_METER_EXTREME_TPS_THRESHOLD);
+    if (!isNaN(val)) envConfig.extremeTpsThreshold = val;
   }
 
   return envConfig;

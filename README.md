@@ -39,7 +39,7 @@ A live tokens-per-second meter plugin for OpenCode. Track AI token throughput in
 - **Multi-Session Support** — Isolated tracking per session with automatic cleanup
 - **Throttled UI Updates** — Configurable update intervals to prevent UI flooding
 - **Optional Time Display** — Elapsed time display (disabled by default, enable with `showElapsed: true`)
-- **TPS-Based Color Coding** — Visual feedback in your theme's colors based on throughput speed; on v2 a theme switch recolors the meter live
+- **TPS-Based Color Coding** — Red, yellow and green in your theme's colors based on throughput speed, plus an optional purple tier with a light and a dark shade; on v2 a theme switch recolors the meter live
 - **Persistent TUI Meter** — OpenCode TUI slot display beside the session prompt on supported versions
 - **Opt-in Toast Fallback** — Legacy toast UI is disabled by default; enable it only for older OpenCode surfaces
 - **Zero Console Logging** — Safe for TUI environments (no console.* calls)
@@ -244,6 +244,7 @@ TPS_METER_FALLBACK_HEURISTIC=chars_div_4  # chars_div_4 | chars_div_3 | words_di
 TPS_METER_ENABLE_COLOR_CODING=false       # Enable color-coded TUI text
 TPS_METER_SLOW_TPS_THRESHOLD=10           # Below this = red (slow)
 TPS_METER_FAST_TPS_THRESHOLD=50           # Above this = green (fast)
+TPS_METER_EXTREME_TPS_THRESHOLD=250       # Above this = purple (off unless set)
 ```
 
 ### JSON Configuration
@@ -306,6 +307,7 @@ Footer: `92.4 TPS · avg 78.1 · 1,842 tok · 00:23`
 | `enableColorCoding` | `boolean` | `false` | Enable TPS-based color coding |
 | `slowTpsThreshold` | `number` | `10` | TPS below this shows red (slow) |
 | `fastTpsThreshold` | `number` | `50` | TPS above this shows green (fast) |
+| `extremeTpsThreshold` | `number` | off | TPS above this shows purple (extreme) |
 
 ---
 
@@ -324,11 +326,25 @@ Enable visual feedback with color-coded TUI text based on token throughput speed
 | Color | TPS Range | Meaning |
 |-------|-----------|---------|
 | 🔴 **Red** | Below `slowTpsThreshold` | Slow generation |
-| 🟡 **Yellow** | Between thresholds | Medium speed |
+| 🟡 **Yellow** | Between `slowTpsThreshold` and `fastTpsThreshold` | Medium speed |
 | 🟢 **Green** | Above `fastTpsThreshold` | Fast generation |
-| 🟢 **Green** | Final stats | Message complete |
+| 🟣 **Purple** | Above `extremeTpsThreshold`, if set | Extremely fast generation |
+| ⚪ **Dimmed** | Final stats | Message complete (toasts show green instead) |
 
-**Note:** Persistent TUI display supports color coding directly. Legacy toast color coding is available only when `toastFallback` is enabled and OpenCode exposes TUI toast methods (`client.tui.showToast` or `client.tui.publish`); the fallback `client.toast` methods only support info/success variants.
+The purple tier is off until you set `extremeTpsThreshold`. For example, red below 50, yellow up to 100, green up to 250 and purple beyond that:
+
+```json
+{
+  "enableColorCoding": true,
+  "slowTpsThreshold": 50,
+  "fastTpsThreshold": 100,
+  "extremeTpsThreshold": 250
+}
+```
+
+Each threshold must be higher than the one before it. If `slowTpsThreshold` is not below `fastTpsThreshold`, both go back to their defaults, so set the two together; an `extremeTpsThreshold` that is not above `fastTpsThreshold` is ignored.
+
+**Note:** Persistent TUI display supports color coding directly. Legacy toast color coding is available only when `toastFallback` is enabled and OpenCode exposes TUI toast methods (`client.tui.showToast` or `client.tui.publish`); the fallback `client.toast` methods only support info/success variants. Toasts have no purple, so they stay green above `extremeTpsThreshold`.
 
 ---
 

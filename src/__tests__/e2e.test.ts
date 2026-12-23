@@ -7,10 +7,17 @@
  * - Plugin integrates correctly with mock OpenCode environment
  */
 
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+
+// loadConfigSync also reads a config from the home folder; keep the developer's own out of here.
+let homedir: { mockRestore(): void };
+beforeEach(() => {
+  homedir = spyOn(os, "homedir").mockReturnValue(path.join(os.tmpdir(), "tps-meter-no-home"));
+});
+afterEach(() => homedir.mockRestore());
 
 describe("E2E: Module Exports", () => {
   it("should export the dual-host plugin module as default", async () => {
@@ -260,5 +267,21 @@ describe("E2E: Config Validation Edge Cases", () => {
     const config = loadConfigSync();
     expect(config.slowTpsThreshold).toBe(5);
     expect(config.fastTpsThreshold).toBe(100);
+  });
+
+  it("should keep the extreme threshold off unless it is above fast", async () => {
+    const { loadConfigSync } = await import("../config.js");
+
+    delete process.env.TPS_METER_EXTREME_TPS_THRESHOLD;
+    expect(loadConfigSync().extremeTpsThreshold).toBe(Infinity); // Off by default
+
+    process.env.TPS_METER_EXTREME_TPS_THRESHOLD = "250";
+    expect(loadConfigSync().extremeTpsThreshold).toBe(250);
+
+    process.env.TPS_METER_EXTREME_TPS_THRESHOLD = "50"; // Equal to the default fast
+    expect(loadConfigSync().extremeTpsThreshold).toBe(Infinity);
+
+    process.env.TPS_METER_EXTREME_TPS_THRESHOLD = "purple";
+    expect(loadConfigSync().extremeTpsThreshold).toBe(Infinity);
   });
 });

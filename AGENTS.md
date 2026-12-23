@@ -361,6 +361,7 @@ unaffected.
 - `TPS_METER_FALLBACK_HEURISTIC` (chars_div_4|chars_div_3|words_div_0_75)
 - `TPS_METER_ENABLE_COLOR_CODING` (boolean, default: false)
 - `TPS_METER_SLOW_TPS_THRESHOLD` / `_FAST_TPS_THRESHOLD` (number, default: 10 / 50)
+- `TPS_METER_EXTREME_TPS_THRESHOLD` (number, off by default; purple tier, coloured by `extremeTpsColor` in `format.ts`)
 
 ### Testing
 - Uses `bun:test` (not Jest/Vitest)

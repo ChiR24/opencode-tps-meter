@@ -14,7 +14,7 @@ import {
   STALL_REPUBLISH_MS,
   TOOL_CALL_FINISH_REASON,
 } from "./constants.js";
-import { formatMeterText } from "./format.js";
+import { extremeTpsColor, formatMeterText } from "./format.js";
 import type { Config } from "./types.js";
 import {
   aggregateReading,
@@ -120,6 +120,9 @@ function colorForSnapshot(
   }
   if (reading.instantTps < config.slowTpsThreshold) {
     return theme.error;
+  }
+  if (reading.instantTps > config.extremeTpsThreshold) {
+    return extremeTpsColor(theme.text);
   }
   if (reading.instantTps > config.fastTpsThreshold) {
     return theme.success;

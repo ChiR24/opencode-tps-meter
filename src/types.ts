@@ -60,6 +60,9 @@ export interface Config {
 
   /** TPS threshold for "fast" (green) - above this is fast (default: 50) */
   fastTpsThreshold: number;
+
+  /** TPS threshold for "extreme" (purple) - above this is extreme (default: Infinity, off) */
+  extremeTpsThreshold: number;
 }
 
 /**
