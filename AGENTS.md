@@ -157,7 +157,7 @@ a `plugin.toml`; for a local directory it looks for `<dir>/plugin.toml`. `build.
 |-------|-----|
 | `console.*` in `src/` | OpenCode spawns the TUI with inherited stdio, so output lands on top of the screen and corrupts it |
 | Throwing on a bad config | Same: ignore invalid values silently |
-| A plain `module.exports` for the CJS root | `build.ts` patches the CommonJS export to `module.exports = exports_src.default;` |
+| The bundler's internal names in `build.ts` | They differ between Bun versions, and releases are built with the newest: 0.5.0 shipped with a broken `require()`. The build now loads its own CJS output and fails if that breaks |
 
 ---
 

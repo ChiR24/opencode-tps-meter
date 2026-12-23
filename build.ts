@@ -94,25 +94,18 @@ async function build(): Promise<void> {
     process.exit(1);
   }
 
-  // Fix CJS export for OpenCode compatibility
-  // OpenCode expects the plugin function directly as module.exports
+  // require() must return the plugin itself, not a namespace around it. Appended because the plugin
+  // is only defined by the end of the file, and written without the bundler's internal names:
+  // those differ between Bun versions, which broke require() in 0.5.0.
   const cjsPath = path.join(outDir, "index.js");
-  let cjsContent = await Bun.file(cjsPath).text();
-  
-  // Remove the original CommonJS export line
-  cjsContent = cjsContent.replace(
-    /module\.exports = __toCommonJS\(exports_src\);\n?/,
-    ""
+  await Bun.write(
+    cjsPath,
+    `${await Bun.file(cjsPath).text()}
+module.exports = module.exports.default;
+module.exports.default = module.exports;
+Object.defineProperty(module.exports, "__esModule", { value: true });
+`
   );
-  
-  // Append the export at the end of the file
-  // This ensures TpsMeterPlugin is defined before we export it
-  cjsContent += `\n// OpenCode compatibility: export plugin function\n`;
-  cjsContent += `module.exports = exports_src.default;\n`;
-  cjsContent += `module.exports.default = exports_src.default;\n`;
-  cjsContent += `Object.defineProperty(module.exports, "__esModule", { value: true });\n`;
-  
-  await Bun.write(cjsPath, cjsContent);
   console.log("✓ Fixed CJS exports for OpenCode compatibility");
 
   // Create a package.json in dist to force CommonJS mode for .js files
@@ -120,6 +113,12 @@ async function build(): Promise<void> {
   const distPkgPath = path.join(outDir, "package.json");
   await Bun.write(distPkgPath, JSON.stringify({ type: "commonjs" }, null, 2));
   console.log("✓ Created dist/package.json with type: commonjs");
+
+  // Releases are built with whatever Bun is newest, so try the result instead of trusting it.
+  if (typeof require(cjsPath).server !== "function") {
+    console.error("CJS build failed: require() does not return the plugin");
+    process.exit(1);
+  }
 
   const desktopResult = await Bun.build({ ...desktopBundle, outdir: path.join(outDir, "desktop") });
   if (!desktopResult.success) {
