@@ -1,3 +1,12 @@
+## v0.5.1 — `require()` works again
+
+A fix for code that loads the package with `require()`. Inside OpenCode, 0.5.0 was not affected.
+
+### Fixed
+
+- **`require("opencode-tps-meter")` returns the plugin again.** In 0.5.0 it failed with
+  `exports_src is not defined`.
+
 ## v0.5.0 — OpenCode Desktop, a purple tier, readings that hold still
 
 The meter now runs in OpenCode Desktop too, very fast output can have a color of its own, and the

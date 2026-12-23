@@ -1,6 +1,6 @@
 {
   "name": "opencode-tps-meter",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Live tokens-per-second meter for OpenCode, in the terminal and on Desktop",
   "type": "module",
   "main": "./dist/index.js",
