@@ -98,6 +98,30 @@ export function formatElapsedTime(ms: number): string {
   return `${minutes.toString().padStart(2, "0")}:${seconds.toString().padStart(2, "0")}`;
 }
 
+/** How fast a reading is. Each host maps these onto its own theme's colours. */
+export type SpeedTier = "idle" | "plain" | "slow" | "medium" | "fast" | "extreme";
+
+/** `idle` for a settled reading, `plain` for a live one with colour coding off. */
+export function speedTier(
+  config: Config,
+  reading: { readonly active: boolean; readonly instantTps: number }
+): SpeedTier {
+  // A stream that has paused is not slow, it is silent: red is for slow writing only.
+  if (!reading.active || reading.instantTps <= 0) {
+    return "idle";
+  }
+  if (!config.enableColorCoding) {
+    return "plain";
+  }
+  if (reading.instantTps < config.slowTpsThreshold) {
+    return "slow";
+  }
+  if (reading.instantTps > config.extremeTpsThreshold) {
+    return "extreme";
+  }
+  return reading.instantTps > config.fastTpsThreshold ? "fast" : "medium";
+}
+
 /**
  * Colour of the "extreme" (purple) tier.
  *

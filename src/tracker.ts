@@ -47,7 +47,6 @@ export function correctedAverage(
 }
 
 export function createTracker(options: TPSTrackerOptions = {}): TPSTracker {
-  const sessionId: string | undefined = options.sessionId;
   const windowMs =
     typeof options.rollingWindowMs === "number" && options.rollingWindowMs > 0
       ? options.rollingWindowMs
@@ -158,28 +157,12 @@ export function createTracker(options: TPSTrackerOptions = {}): TPSTracker {
       return origin === null || lastAt === null ? 0 : lastAt - origin;
     },
 
-    getSessionId(): string | undefined {
-      return sessionId;
-    },
-
     reset(): void {
       entries = [];
       totalTokens = 0;
       ratedTokens = 0;
       origin = null;
       lastAt = null;
-    },
-
-    getBufferSize(): number {
-      return entries.length;
-    },
-
-    getMaxBufferSize(): number {
-      return MAX_BUFFER_SIZE;
-    },
-
-    getWindowMs(): number {
-      return windowMs;
     },
   };
 }

@@ -64,8 +64,7 @@ describe("E2E: Plugin Loading", () => {
     expect(config.toastFallback).toBe(false);
     expect(config.updateIntervalMs).toBe(50);
     expect(config.initialDisplayDelayMs).toBe(10);
-    expect(config.rollingWindowMs).toBe(1000);
-    expect(config.format).toBe("compact");
+    expect(config.rollingWindowMs).toBe(500);
   });
 
   it("should load successfully with a mock OpenCode context", async () => {
@@ -160,7 +159,6 @@ describe("E2E: Configuration Loading", () => {
         enabled: false,
         updateIntervalMs: 500,
         initialDisplayDelayMs: 25,
-        format: "verbose",
       })
     );
 
@@ -168,8 +166,7 @@ describe("E2E: Configuration Loading", () => {
     expect(config.enabled).toBe(false);
     expect(config.updateIntervalMs).toBe(500);
     expect(config.initialDisplayDelayMs).toBe(25);
-    expect(config.format).toBe("verbose");
-    expect(config.rollingWindowMs).toBe(1000);
+    expect(config.rollingWindowMs).toBe(500);
   });
 });
 
@@ -204,7 +201,7 @@ describe("E2E: Config Validation Edge Cases", () => {
 
     const config = loadConfigSync();
     expect(config.updateIntervalMs).toBe(50); // Default
-    expect(config.rollingWindowMs).toBe(1000); // Default
+    expect(config.rollingWindowMs).toBe(500); // Default
     expect(config.minVisibleTPS).toBe(0); // Default
   });
 
@@ -216,7 +213,7 @@ describe("E2E: Config Validation Edge Cases", () => {
 
     const config = loadConfigSync();
     expect(config.updateIntervalMs).toBe(50); // Default
-    expect(config.rollingWindowMs).toBe(1000); // Default
+    expect(config.rollingWindowMs).toBe(500); // Default
   });
 
   it("should reject negative numbers and fall back to defaults", async () => {
@@ -228,7 +225,7 @@ describe("E2E: Config Validation Edge Cases", () => {
 
     const config = loadConfigSync();
     expect(config.updateIntervalMs).toBe(50); // Default
-    expect(config.rollingWindowMs).toBe(1000); // Default
+    expect(config.rollingWindowMs).toBe(500); // Default
     expect(config.minVisibleTPS).toBe(0); // Default
   });
 

@@ -5,7 +5,8 @@ const chunk = "the quick brown fox jumps over ";
 
 async function run(label: string, deltas: number, heuristic: string) {
   process.env.TPS_METER_FALLBACK_HEURISTIC = heuristic;
-  process.env.TPS_METER_TOAST_FALLBACK = "false";
+  // Without toasts the plugin does no work at all; the empty client shows none.
+  process.env.TPS_METER_TOAST_FALLBACK = "true";
   const handlers = plugin.server({ logger, client: {} } as never) as {
     event: (a: { event: unknown }) => void;
   };

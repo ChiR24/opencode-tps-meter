@@ -21,7 +21,13 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { AGGREGATE_TICK_INTERVAL_MS } from "../constants.js";
 import { defaultConfig, loadConfigSync } from "../config.js";
-import { extremeTpsColor, formatCacheHit, formatMeterText, formatSessionCacheHit } from "../format.js";
+import {
+  extremeTpsColor,
+  formatCacheHit,
+  formatMeterText,
+  formatSessionCacheHit,
+  speedTier,
+} from "../format.js";
 import type { Config } from "../types.js";
 import {
   aggregateReading,
@@ -31,10 +37,9 @@ import {
   sameIDs,
   SUBAGENT_LINGER_MS,
 } from "./family.js";
-import { createMeter, type V2Snapshot } from "./meter.js";
+import { createMeter, METER_EVENT_TYPES, type V2Snapshot } from "./meter.js";
 import { createLedger, type V2Ledger } from "./ledger.js";
 import type {
-  V2AnyMeterEvent,
   V2Cleanup,
   V2KeymapLayer,
   V2PluginDefinition,
@@ -42,6 +47,8 @@ import type {
   V2Rgba,
   V2SessionData,
   V2SlotInput,
+  V2Storage,
+  V2StoreHandle,
   V2TuiContext,
   V2UnknownEvent,
 } from "./types.js";
@@ -58,26 +65,6 @@ const STATUS_EVENTS: ReadonlySet<string> = new Set([
   "session.execution.interrupted",
 ]);
 
-/** Events the TUI plugin subscribes to. */
-const SUBSCRIBED_EVENTS: ReadonlyArray<V2AnyMeterEvent["type"]> = [
-  "session.text.delta",
-  "session.reasoning.delta",
-  "session.step.ended",
-  "session.step.failed",
-  "session.usage.updated",
-  "session.idle",
-  "session.step.started",
-  "session.tool.input.delta",
-  "session.tool.input.ended",
-  "session.tool.called",
-  "session.tool.success",
-  "session.tool.failed",
-  "session.execution.started",
-  "session.execution.succeeded",
-  "session.execution.failed",
-  "session.execution.interrupted",
-];
-
 /** How much the footer meter shows. Cycled by the `/tps` command. */
 type DisplayMode = "compact" | "detailed" | "hidden";
 
@@ -88,6 +75,29 @@ const DASHBOARD_ROUTE = "tps";
 
 /** Plugin id the host stamps on plugin routes created through our router. */
 const PLUGIN_ID = "opencode-tps-meter";
+
+/** What one generation of the plugin leaves for the next. */
+interface Handover {
+  readings?: ReadonlyMap<string, V2Snapshot>;
+  mode?: DisplayMode;
+}
+
+/**
+ * Opens the state that outlives a plugin reload.
+ *
+ * The host restarts EVERY plugin whenever its plugin list changes, and its server restarting or
+ * another plugin failing to load is enough to change it. That happens while the user is idle, and
+ * left the footer blank until the next reply. `storage.memory` belongs to the host, so what the
+ * old generation puts there is still there for the new one.
+ */
+function openHandover(storage: V2Storage | undefined): V2StoreHandle<Handover> | undefined {
+  try {
+    const handle = storage?.memory<Handover>("handover.v1", { initial: {} });
+    return handle && typeof handle[1] === "function" ? handle : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function loadTuiConfig(options?: Readonly<Record<string, unknown>>): Config {
   try {
@@ -167,22 +177,20 @@ export function colorForSnapshot(
   config: Config,
   reading: { readonly active: boolean; readonly instantTps: number }
 ): V2Rgba | string {
-  if (!reading.active) {
-    return theme.text.subdued;
+  switch (speedTier(config, reading)) {
+    case "idle":
+      return theme.text.subdued;
+    case "plain":
+      return theme.text.default;
+    case "slow":
+      return theme.text.feedback.error.default;
+    case "medium":
+      return theme.text.feedback.warning.default;
+    case "fast":
+      return theme.text.feedback.success.default;
+    case "extreme":
+      return extremeTpsColor(theme.text.default);
   }
-  if (!config.enableColorCoding) {
-    return theme.text.default;
-  }
-  if (reading.instantTps < config.slowTpsThreshold) {
-    return theme.text.feedback.error.default;
-  }
-  if (reading.instantTps > config.extremeTpsThreshold) {
-    return extremeTpsColor(theme.text.default);
-  }
-  if (reading.instantTps > config.fastTpsThreshold) {
-    return theme.text.feedback.success.default;
-  }
-  return theme.text.feedback.warning.default;
 }
 
 const IDLE_READING = { active: false, instantTps: 0 } as const;
@@ -545,12 +553,15 @@ function DashboardPage(props: {
       .map(([key, entry]) => ({
         key,
         entry,
-        meanTps: entry.generationMs > 0 ? entry.tokens / (entry.generationMs / 1000) : 0,
+        meanTps: props.ledger.meanTps(key),
       }))
       .sort((a, b) => b.meanTps - a.meanTps);
   });
 
-  const live = createMemo(() => [...props.snapshots().values()].filter((s) => s.active));
+  // A session that died mid-stream never settles, but its rate has fallen to zero.
+  const live = createMemo(() =>
+    [...props.snapshots().values()].filter((s) => s.active && s.instantTps > 0)
+  );
 
   const header =
     "model".padEnd(34) +
@@ -612,28 +623,29 @@ function CommandLayer(props: {
   ledger: V2Ledger;
   openDashboard: () => void;
 }) {
+  /** Stats for the session on screen, or for the latest one where there is no session. */
   const describe = (): string => {
-    const entries = [...props.snapshots().values()];
-    if (entries.length === 0) {
+    const readings = props.snapshots();
+    const sessionID = props.ctx.ui.router?.current().sessionID;
+    const s = sessionID
+      ? readings.get(sessionID)
+      : [...readings.values()].sort((a, b) => b.lastActivityAt - a.lastActivityAt)[0];
+    if (!s) {
       return "No throughput recorded yet.";
     }
-    return entries
-      .map((s) => {
-        const parts = [`${tps(s.active ? s.instantTps : s.avgTps)} TPS`, `${s.totalTokens} tok`];
-        if (s.toolMs > 0) parts.push(`tools ${ms(s.toolMs)}`);
-        if (s.ttftMs > 0) parts.push(`ttft ${ms(s.ttftMs)}`);
-        if (s.overheadTokens > 0) parts.push(`+${s.overheadTokens} overhead`);
-        const cache = formatCacheHit(s);
-        if (cache !== null) {
-          parts.push(`cache ${cache}`);
-        }
-        const sessionCache = formatSessionCacheHit(s);
-        if (sessionCache !== null) {
-          parts.push(`session cache ${sessionCache}`);
-        }
-        return parts.join(" · ");
-      })
-      .join(" | ");
+    const parts = [`${tps(s.active ? s.instantTps : s.avgTps)} TPS`, `${s.totalTokens} tok`];
+    if (s.toolMs > 0) parts.push(`tools ${ms(s.toolMs)}`);
+    if (s.ttftMs > 0) parts.push(`ttft ${ms(s.ttftMs)}`);
+    if (s.overheadTokens > 0) parts.push(`+${s.overheadTokens} overhead`);
+    const cache = formatCacheHit(s);
+    if (cache !== null) {
+      parts.push(`cache ${cache}`);
+    }
+    const sessionCache = formatSessionCacheHit(s);
+    if (sessionCache !== null) {
+      parts.push(`session cache ${sessionCache}`);
+    }
+    return parts.join(" · ");
   };
 
   const layer = (): V2KeymapLayer => ({
@@ -707,7 +719,9 @@ export function setupTui(ctx: V2TuiContext): V2Cleanup | void {
   } catch {
     // Start uncalibrated; the meter learns again from the first settled step.
   }
+  const handover = openHandover(ctx.storage);
   const meter = createMeter(config, {
+    initialSnapshots: handover?.[0].readings,
     onStepSettled: (measurement) => {
       try {
         ledger.record(measurement);
@@ -724,9 +738,9 @@ export function setupTui(ctx: V2TuiContext): V2Cleanup | void {
       }
     },
   });
-  const [snapshots, setSnapshots] = createSignal<ReadonlyMap<string, V2Snapshot>>(new Map());
+  const [snapshots, setSnapshots] = createSignal(meter.getSnapshots());
   const [statusRevision, setStatusRevision] = createSignal(0);
-  const [mode, setMode] = createSignal<DisplayMode>("compact");
+  const [mode, setMode] = createSignal<DisplayMode>(handover?.[0].mode ?? "compact");
   const disposers: Array<() => void> = [];
 
   /**
@@ -765,6 +779,18 @@ export function setupTui(ctx: V2TuiContext): V2Cleanup | void {
   };
 
   const cleanup = (): void => {
+    // Before dispose(), which drops the readings. A second call must not overwrite them with none.
+    const readings = meter.getSnapshots();
+    try {
+      handover?.[1]((draft) => {
+        if (readings.size > 0) {
+          draft.readings = readings;
+        }
+        draft.mode = mode();
+      });
+    } catch {
+      // The next generation starts blank, as it would on a host without `storage.memory`.
+    }
     for (const dispose of disposers) {
       dispose();
     }
@@ -780,7 +806,7 @@ export function setupTui(ctx: V2TuiContext): V2Cleanup | void {
   try {
     disposers.push(meter.subscribe((next) => setSnapshots(() => next)));
 
-    for (const type of SUBSCRIBED_EVENTS) {
+    for (const type of METER_EVENT_TYPES) {
       disposers.push(
         ctx.data.on(type, (event) => {
           meter.handleEvent(event as unknown as V2UnknownEvent);

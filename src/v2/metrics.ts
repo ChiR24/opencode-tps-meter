@@ -38,7 +38,6 @@ export interface TurnMetrics {
 export interface ModelAttribution {
   /** `providerID/modelID[#variant]`, or "default" before any step.started is seen. */
   key: string;
-  model?: V2ModelRef;
   agent?: string;
 }
 
@@ -61,8 +60,10 @@ interface SessionMetrics {
   firstTokenAt: number | null;
   toolMs: number;
   interrupted: boolean;
-  /** Tool callID -> host timestamp when execution began. */
-  runningTools: Map<string, number>;
+  /** Calls executing now. Tools can overlap, so time counts while any of them runs. */
+  runningTools: Set<string>;
+  /** Host timestamp when the first of `runningTools` began. */
+  toolsSince: number;
   /** Heuristic tokens counted for the current step, for calibration. */
   stepHeuristicTokens: number;
   /** Fractional remainder so scaling never silently drops sub-token amounts. */
@@ -83,9 +84,6 @@ export interface V2Metrics {
   calibrate(sessionID: string, realTokens: number): void;
   turnOf(sessionID: string): TurnMetrics;
   attributionOf(sessionID: string): ModelAttribution;
-  /** Samples recorded for this session's current model. */
-  samplesOf(sessionID: string): number;
-  resetTurn(sessionID: string): void;
   forget(sessionID: string): void;
   dispose(): void;
 }
@@ -118,7 +116,8 @@ export function createMetrics(options: MetricsOptions = {}): V2Metrics {
         firstTokenAt: null,
         toolMs: 0,
         interrupted: false,
-        runningTools: new Map(),
+        runningTools: new Set(),
+        toolsSince: 0,
         stepHeuristicTokens: 0,
         carry: 0,
         attribution: { key: "default" },
@@ -130,10 +129,6 @@ export function createMetrics(options: MetricsOptions = {}): V2Metrics {
 
   function factorFor(key: string): number {
     return calibration.get(key)?.factor ?? 1;
-  }
-
-  function attributionFor(sessionID: string): ModelAttribution {
-    return sessions.get(sessionID)?.attribution ?? { key: "default" };
   }
 
   return {
@@ -158,24 +153,22 @@ export function createMetrics(options: MetricsOptions = {}): V2Metrics {
         key: model
           ? `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
           : state.attribution.key,
-        model: model ?? state.attribution.model,
         agent: agent ?? state.attribution.agent,
       };
     },
 
     onToolCalled(sessionID, callID, at) {
-      get(sessionID).runningTools.set(callID, at);
+      const state = get(sessionID);
+      if (state.runningTools.size === 0) {
+        state.toolsSince = at;
+      }
+      state.runningTools.add(callID);
     },
 
     onToolSettled(sessionID, callID, at) {
       const state = get(sessionID);
-      const startedAt = state.runningTools.get(callID);
-      if (startedAt === undefined) {
-        return;
-      }
-      state.runningTools.delete(callID);
-      if (at > startedAt) {
-        state.toolMs += at - startedAt;
+      if (state.runningTools.delete(callID) && state.runningTools.size === 0) {
+        state.toolMs += Math.max(0, at - state.toolsSince);
       }
     },
 
@@ -249,22 +242,8 @@ export function createMetrics(options: MetricsOptions = {}): V2Metrics {
       return { ttftMs, toolMs: state.toolMs, interrupted: state.interrupted };
     },
 
-    attributionOf: attributionFor,
-
-    // Deliberately closes over `attributionFor` rather than using `this`, so the method
-    // keeps working if a caller destructures it off the object.
-    samplesOf(sessionID) {
-      return calibration.get(attributionFor(sessionID).key)?.samples ?? 0;
-    },
-
-    resetTurn(sessionID) {
-      const state = sessions.get(sessionID);
-      if (!state) {
-        return;
-      }
-      state.stepHeuristicTokens = 0;
-      state.carry = 0;
-      state.runningTools.clear();
+    attributionOf(sessionID) {
+      return sessions.get(sessionID)?.attribution ?? { key: "default" };
     },
 
     forget(sessionID) {

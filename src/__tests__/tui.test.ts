@@ -1,4 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+
+// The first render compiles the TUI, which takes longer than the default 5s on a busy machine.
+setDefaultTimeout(30_000);
 
 const stableEnv = {
   TPS_METER_ENABLED: "true",
@@ -9,7 +12,6 @@ const stableEnv = {
   TPS_METER_SHOW_INSTANT: "true",
   TPS_METER_SHOW_TOTAL_TOKENS: "true",
   TPS_METER_SHOW_ELAPSED: "false",
-  TPS_METER_FORMAT: "compact",
   TPS_METER_MIN_VISIBLE_TPS: "0",
   TPS_METER_FALLBACK_HEURISTIC: "chars_div_4",
   TPS_METER_ENABLE_COLOR_CODING: "false",
@@ -902,6 +904,51 @@ describe("TUI plugin", () => {
     const falling = await liveTps();
     expect(falling).toBeGreaterThan(0);
     expect(falling).toBeLessThan(live);
+
+    view.renderer.destroy();
+    for (const callback of disposeCallbacks) {
+      await callback();
+    }
+  });
+
+  // "pending" is a tool call being written: v1 sends its text only once it is complete.
+  it.each(["pending", "running"])("freezes the reading while a tool is %s instead of letting it decay to zero", async (status) => {
+    const { disposeCallbacks, handlers, slotPlugin, testRender, theme } = await createHarness();
+    const ids = { sessionID: "session-tool-run", messageID: "message-tool-run" };
+    handlers.get("message.updated")?.({
+      type: "message.updated",
+      properties: {
+        ...ids,
+        info: { id: ids.messageID, sessionID: ids.sessionID, role: "assistant", time: { created: Date.now() } },
+      },
+    });
+    const chunk = () =>
+      handlers.get("message.part.delta")?.({
+        type: "message.part.delta",
+        properties: { ...ids, partID: "part-1", field: "text", delta: "abcd".repeat(10) },
+      });
+    chunk();
+    await delay(100);
+    chunk();
+    handlers.get("message.part.updated")?.({
+      type: "message.part.updated",
+      properties: { sessionID: ids.sessionID, part: { ...ids, id: "t", type: "tool", state: { status } } },
+    });
+
+    const slot = slotPlugin?.slots.session_prompt_right;
+    const view = await testRender(() => slot?.({ theme }, { session_id: ids.sessionID }), {
+      width: 80,
+      height: 5,
+    });
+    const read = async () => {
+      await view.flush();
+      return /([0-9.]+) TPS · avg ([0-9.]+)/.exec(view.captureCharFrame())?.slice(1);
+    };
+    const frozen = await read();
+    expect(Number(frozen?.[0])).toBeGreaterThan(0);
+    expect(frozen?.[0]).toBe(frozen?.[1]); // settled: the leading figure is the average
+    await delay(400);
+    expect(await read()).toEqual(frozen);
 
     view.renderer.destroy();
     for (const callback of disposeCallbacks) {

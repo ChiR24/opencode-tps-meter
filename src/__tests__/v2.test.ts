@@ -1,8 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, setSystemTime } from "bun:test";
 
 import { createMeter, type V2Snapshot } from "../v2/meter.js";
 import { loadConfigSync } from "../config.js";
+import { STALL_REPUBLISH_MS } from "../constants.js";
+import { speedTier } from "../format.js";
 import type { V2UnknownEvent } from "../v2/types.js";
+
+// The first render compiles the TUI, which takes longer than the default 5s on a busy machine.
+setDefaultTimeout(30_000);
 
 const stableEnv = {
   TPS_METER_ENABLED: "true",
@@ -13,7 +18,6 @@ const stableEnv = {
   TPS_METER_SHOW_INSTANT: "true",
   TPS_METER_SHOW_TOTAL_TOKENS: "true",
   TPS_METER_SHOW_ELAPSED: "false",
-  TPS_METER_FORMAT: "compact",
   TPS_METER_MIN_VISIBLE_TPS: "0",
   TPS_METER_FALLBACK_HEURISTIC: "chars_div_4",
   TPS_METER_ENABLE_COLOR_CODING: "false",
@@ -748,7 +752,8 @@ describe("v2 plugin entries", () => {
 
     // The v2 events that replace v1's message.* family, plus the step/tool/execution
     // events Tier 2 needs for attribution and turn decomposition.
-    expect([...handlers.keys()].sort()).toEqual([
+    const subscribed = [...handlers.keys()].sort();
+    expect(subscribed).toEqual([
       "session.execution.failed",
       "session.execution.interrupted",
       "session.execution.started",
@@ -758,11 +763,13 @@ describe("v2 plugin entries", () => {
       "session.step.ended",
       "session.step.failed",
       "session.step.started",
+      "session.step.streamed",
       "session.text.delta",
       "session.tool.called",
       "session.tool.failed",
       "session.tool.input.delta",
       "session.tool.input.ended",
+      "session.tool.input.started",
       "session.tool.success",
       "session.usage.updated",
     ]);
@@ -771,24 +778,7 @@ describe("v2 plugin entries", () => {
     await (cleanup as () => void | Promise<void>)();
 
     expect(slotDisposed).toBe(true);
-    expect(removedHandlers.sort()).toEqual([
-      "session.execution.failed",
-      "session.execution.interrupted",
-      "session.execution.started",
-      "session.execution.succeeded",
-      "session.idle",
-      "session.reasoning.delta",
-      "session.step.ended",
-      "session.step.failed",
-      "session.step.started",
-      "session.text.delta",
-      "session.tool.called",
-      "session.tool.failed",
-      "session.tool.input.delta",
-      "session.tool.input.ended",
-      "session.tool.success",
-      "session.usage.updated",
-    ]);
+    expect(removedHandlers.sort()).toEqual(subscribed);
   });
 
   it("does not register anything when disabled", async () => {
@@ -815,51 +805,16 @@ describe("v2 plugin entries", () => {
     expect(cleanup).toBeUndefined();
   });
 
-  it("drains the server event stream and stops on cleanup", async () => {
-    const { setupServer, getSnapshots } = await import("../v2/server.js");
+  it("does nothing in the server process", async () => {
+    const { default: server } = await import("../v2/server.js");
+    const { setupAuto } = await import("../v2/dispatch.js");
+    const subscribed: string[] = [];
+    const context = { event: { subscribe: () => subscribed.push("events") } };
 
-    let aborted = false;
-    // Two flushes 100ms apart, as the host sends them: one chunk alone has no rate.
-    const now = Date.now();
-    const events: V2UnknownEvent[] = [
-      { ...textDelta("ses_srv", "streaming through "), created: now - 100 },
-      { ...textDelta("ses_srv", "the server plugin"), created: now },
-    ];
-
-    const cleanup = setupServer({
-      options: undefined,
-      event: {
-        subscribe: ({ signal }: { signal?: AbortSignal } = {}) => ({
-          async *[Symbol.asyncIterator]() {
-            for (const event of events) {
-              yield event;
-            }
-            // Stay open until aborted, mirroring the real long-lived stream.
-            await new Promise<void>((resolve) => {
-              if (!signal) {
-                resolve();
-                return;
-              }
-              signal.addEventListener("abort", () => {
-                aborted = true;
-                resolve();
-              });
-            });
-          },
-        }),
-      },
-    } as never);
-
-    await delay(40);
-
-    expect(getSnapshots().get("ses_srv")?.totalTokens).toBeGreaterThan(0);
-
-    expect(typeof cleanup).toBe("function");
-    await (cleanup as () => void | Promise<void>)();
-    await delay(10);
-
-    expect(aborted).toBe(true);
-    expect(getSnapshots().size).toBe(0);
+    expect(server.setup(context)).toBeUndefined();
+    expect(await setupAuto(context)).toBeUndefined();
+    // Counting every session's text there would be work nothing can display or read.
+    expect(subscribed).toEqual([]);
   });
 });
 
@@ -1030,9 +985,7 @@ describe("v2 theme normalization", () => {
       overheadTokens: 0,
       ttftMs: 0,
       toolMs: 0,
-      generationTps: 20,
       modelKey: "default",
-      calibrationSamples: 0,
       interrupted: false,
     };
 
@@ -1135,9 +1088,7 @@ describe("v2 theme normalization", () => {
       overheadTokens: 0,
       ttftMs: 0,
       toolMs: 0,
-      generationTps: 20,
       modelKey: "default",
-      calibrationSamples: 0,
       interrupted: false,
     };
 
@@ -1276,15 +1227,62 @@ describe("v2 metrics", () => {
 
     meter.handleEvent(evt("session.execution.started", at(base, 0), { sessionID: "s" }));
     meter.handleEvent(textAt("s", "abcdefghijklmnopqrstuvwxyz01", at(base, 100)));
-    // A tool runs while the model is still writing: the only way tool time overlaps a step
-    // is a parallel tool call, and the model really was generating throughout it.
+    // Two overlapping tools while the model is still writing: 2s of waiting, not 3.5s.
     meter.handleEvent(evt("session.tool.called", at(base, 200), { sessionID: "s", id: "c1" }));
-    meter.handleEvent(evt("session.tool.success", at(base, 2200), { sessionID: "s", id: "c1" }));
+    meter.handleEvent(evt("session.tool.called", at(base, 700), { sessionID: "s", id: "c2" }));
+    meter.handleEvent(evt("session.tool.success", at(base, 1700), { sessionID: "s", id: "c1" }));
+    meter.handleEvent(evt("session.tool.success", at(base, 2200), { sessionID: "s", id: "c2" }));
     meter.handleEvent(textAt("s", "abcdefghijklmnopqrstuvwxyz02", at(base, 2300)));
 
     const s = snap("s");
     expect(s?.toolMs).toBe(2000);
-    expect(s?.generationTps).toBe(s?.avgTps);
+    // 7 rated tokens over the 2.2s the model was writing.
+    expect(s?.avgTps).toBeCloseTo(7 / 2.2, 5);
+    meter.dispose();
+  });
+
+  it.each(["session.tool.input.started", "session.tool.called", "session.step.streamed"])(
+    "freezes the reading at its average on %s, instead of decaying to a red 0.0",
+    async (type) => {
+      const { meter, snap } = harness();
+      stream(meter, "s", "the model writes something and then calls a tool");
+      const live = snap("s");
+      expect(live?.active).toBe(true);
+
+      meter.handleEvent(evt(type, Date.now(), { sessionID: "s", id: "c1" }));
+      expect(snap("s")).toMatchObject({ active: false, avgTps: live!.avgTps });
+      // The tool runs well past the stall timer; nothing may bring the decaying rate back.
+      await delay(STALL_REPUBLISH_MS + 60);
+      expect(snap("s")).toMatchObject({ active: false, avgTps: live!.avgTps });
+
+      // Later output in the same step is live again.
+      stream(meter, "s", "and writes some more after the tool call");
+      expect(snap("s")?.active).toBe(true);
+      meter.dispose();
+    }
+  );
+
+  it("does not count a tool's run time against a step too short to time", () => {
+    const { meter, snap } = harness();
+    const base = Date.now() - 120_000;
+    const step = { sessionID: "s", assistantMessageID: "m1" };
+
+    // The whole step is one tool call, written in 2s; its command then runs for a minute.
+    meter.handleEvent(evt("session.step.started", base, step));
+    meter.handleEvent(
+      evt("session.tool.input.ended", at(base, 2000), { ...step, id: "c1", text: "x".repeat(400) })
+    );
+    meter.handleEvent(evt("session.tool.called", at(base, 2000), { ...step, id: "c1" }));
+    meter.handleEvent(evt("session.tool.success", at(base, 62_000), { ...step, id: "c1" }));
+    meter.handleEvent(
+      evt("session.step.ended", at(base, 62_000), {
+        ...step,
+        finish: "tool-calls",
+        tokens: { input: 0, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+      })
+    );
+
+    expect(snap("s")?.avgTps).toBe(50); // 100 tokens in 2s, not in 62s
     meter.dispose();
   });
 
@@ -1319,7 +1317,6 @@ describe("v2 metrics", () => {
       evt("session.step.started", at(base, 0), { sessionID: "s", assistantMessageID: "m1", model })
     );
     meter.handleEvent(textAt("s", forty, at(base, 10), "m1"));
-    expect(snap("s")?.calibrationSamples ?? 0).toBe(0); // not yet calibrated
     meter.handleEvent(
       evt("session.step.ended", at(base, 100), {
         sessionID: "s",
@@ -1337,9 +1334,7 @@ describe("v2 metrics", () => {
     meter.handleEvent(textAt("s", forty, at(base, 210), "m2"));
     meter.handleEvent(textAt("s", forty, at(base, 260), "m2"));
 
-    const s = snap("s");
-    expect(s?.calibrationSamples).toBe(1);
-    expect(s?.totalTokens).toBe(40); // 20 heuristic * factor 2
+    expect(snap("s")?.totalTokens).toBe(40); // 20 heuristic * factor 2
     meter.dispose();
   });
 
@@ -1370,12 +1365,11 @@ describe("v2 metrics", () => {
     meter.handleEvent(textAt("s", forty, at(base, 210), "m2"));
     meter.handleEvent(textAt("s", forty, at(base, 260), "m2"));
 
-    expect(snap("s")?.calibrationSamples).toBe(0);
     expect(snap("s")?.totalTokens).toBe(20); // uncalibrated
     meter.dispose();
   });
 
-  it("marks an interrupted turn as untrustworthy", async () => {
+  it("marks an interrupted turn as untrustworthy", () => {
     const { meter, snap } = harness();
     const base = Date.now();
 
@@ -1385,11 +1379,8 @@ describe("v2 metrics", () => {
     meter.handleEvent(
       evt("session.execution.interrupted", at(base, 120), { sessionID: "s", reason: "user" })
     );
-    meter.handleEvent(textAt("s", " trailing", at(base, 180)));
-    // The publish throttle is wall-clock, so let the scheduled update land.
-    await delay(40);
 
-    expect(snap("s")?.interrupted).toBe(true);
+    expect(snap("s")).toMatchObject({ interrupted: true, active: false });
     meter.dispose();
   });
 });
@@ -1424,6 +1415,21 @@ describe("v2 ledger", () => {
     ledger.record({ modelKey: "", tokens: 100, generationMs: 100, cost: 0, ttftMs: 0 });
 
     expect(Object.keys(ledger.read().models)).toHaveLength(0);
+  });
+
+  it("counts a step once, however many open terminals record it", async () => {
+    const { createLedger } = await import("../v2/ledger.js");
+    // One store on disk, shared by two terminals that both receive every session's events.
+    const shared = { version: 2, models: {} as Record<string, { samples: number }> };
+    const storage = { store: () => [shared, (mutate: (draft: object) => void) => mutate(shared)] };
+    const [one, two] = [createLedger(storage as never), createLedger(storage as never)];
+    const step = { modelKey: "p/m", tokens: 100, generationMs: 1000, cost: 0, ttftMs: 0 };
+
+    for (const stepID of ["msg_1", "msg_2"]) {
+      one.record({ ...step, stepID });
+      two.record({ ...step, stepID });
+    }
+    expect(shared.models["p/m"]?.samples).toBe(2);
   });
 
   it("writes through the host store when one is provided", async () => {
@@ -1536,6 +1542,119 @@ describe("v2 optional surfaces", () => {
 
     expect(typeof cleanup).toBe("function");
     await (cleanup as () => void | Promise<void>)();
+  });
+
+  it("keeps the reading, session totals and display mode across a plugin reload", async () => {
+    const { ensureSolidTransformPlugin } = await import("@opentui/solid/bun-plugin");
+    ensureSolidTransformPlugin();
+    const { setupTui } = await import("../v2/tui.js");
+    const { testRender } = await import("@opentui/solid");
+    const { RGBA } = await import("@opentui/core");
+    const { createStore, produce } = await import("solid-js/store");
+    const live = RGBA.fromInts(255, 255, 255, 255);
+    const muted = RGBA.fromInts(90, 90, 90, 255);
+
+    // The host keeps one live store per key and hands it to every generation of the plugin.
+    const memory = new Map<string, unknown>();
+    const toasts: string[] = [];
+    const start = () => {
+      const handlers = new Map<string, (event: unknown) => void>();
+      const claims: Array<Record<string, unknown> & { render: (input: unknown) => unknown }> = [];
+      let commands: Array<{ run: (input?: string) => void }> = [];
+      const cleanup = setupTui({
+        theme: { text: { base: live, muted, feedback: {} } },
+        data: {
+          on: (type: string, handler: (event: unknown) => void) => {
+            handlers.set(type, handler);
+            return () => handlers.delete(type);
+          },
+        },
+        ui: {
+          slot: (claim: (typeof claims)[number]) => {
+            claims.push(claim);
+            return () => {};
+          },
+          toast: { show: (toast: { message: string }) => toasts.push(toast.message) },
+          router: {
+            register: () => () => {},
+            navigate: () => {},
+            current: () => ({ type: "session", sessionID: "ses-keep" }),
+          },
+        },
+        keymap: {
+          layer: (input: () => { commands: typeof commands }) => {
+            commands = input().commands;
+          },
+        },
+        storage: {
+          store: (_key: string, options: { initial: object }) => [options.initial, () => {}],
+          memory: (key: string, options: { initial: object }) => {
+            if (!memory.has(key)) {
+              const [value, set] = createStore(options.initial);
+              memory.set(key, [value, (mutate: (draft: object) => void) => set(produce(mutate))]);
+            }
+            return memory.get(key);
+          },
+        },
+      } as never) as () => void;
+      const draw = async (claim: (typeof claims)[number] | undefined) => {
+        const view = await testRender(() => claim!.render({ sessionID: "ses-keep" }) as never, {
+          width: 120,
+          height: 3,
+        });
+        await view.flush();
+        const span = view.captureSpans().lines.flatMap((line) => line.spans).find((s) => s.text.trim());
+        view.renderer.destroy();
+        return { text: span?.text.trim() ?? "", color: span?.fg.toInts() };
+      };
+      return {
+        cleanup,
+        emit: (event: V2UnknownEvent) => handlers.get(event.type)?.(event),
+        footer: () => draw(claims.find((claim) => claim.after === "prompt.footer.status")),
+        tps: async (input: string) => {
+          await draw(claims.find((claim) => claim.append === "app"));
+          commands[0]?.run(input);
+        },
+      };
+    };
+
+    const first = start();
+    stream({ handleEvent: first.emit }, "ses-keep", "hello there, streaming at a decent clip");
+    first.emit(stepEndedWithCache("ses-keep", "stop", { input: 100, output: 12, cacheRead: 900 }));
+    const before = await first.footer();
+    expect(before.text).toContain("12 tok · cache 90% · session cache 90%");
+
+    // The host restarts every plugin when its plugin list changes, e.g. as its server restarts.
+    first.cleanup();
+    const second = start();
+    expect(await second.footer()).toEqual(before);
+
+    // The next step adds to the session's totals: 900 cached of 2,000, not 0 of 1,000.
+    stream({ handleEvent: second.emit }, "ses-keep", "and a second reply after the reload", "msg_2");
+    second.emit(
+      stepEndedWithCache("ses-keep", "stop", { input: 1000, output: 9, cacheRead: 0 }, "msg_2")
+    );
+    expect((await second.footer()).text).toContain("session cache 45%");
+
+    // Reloaded mid-stream, the reading comes back settled: that stream may be long gone.
+    stream({ handleEvent: second.emit }, "ses-keep", "cut off by the next reload", "msg_3");
+    expect((await second.footer()).color).toEqual(live.toInts());
+    second.cleanup();
+    const third = start();
+    expect((await third.footer()).color).toEqual(muted.toInts());
+
+    // `/tps detail` describes the chat on screen, not every chat this terminal has seen.
+    stream({ handleEvent: third.emit }, "ses-other", "another chat, streaming in the background");
+    await third.tps("detail");
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toStartWith((await third.footer()).text.split(" · ")[0]!);
+    expect(toasts[0]).not.toContain(" | ");
+
+    await third.tps("hidden");
+    third.cleanup();
+    const fourth = start();
+    expect((await fourth.footer()).text).toBe("");
+    fourth.cleanup();
   });
 
   it("drops finished subagents from the sidebar after the linger window", async () => {
@@ -1963,61 +2082,6 @@ describe("v2 optional surfaces", () => {
   });
 });
 
-describe("v2 server wire timings", () => {
-  it("measures request-dispatch to response-headers latency", async () => {
-    const { setupServer, getWireTimings } = await import("../v2/server.js");
-
-    const hooks = new Map<string, (input: Record<string, unknown>) => void>();
-    const cleanup = setupServer({
-      options: undefined,
-      event: {
-        subscribe: () => ({
-          async *[Symbol.asyncIterator]() {
-            // no events; this test only exercises the HTTP hooks
-          },
-        }),
-      },
-      session: {
-        hook: (name: string, cb: (input: Record<string, unknown>) => void) => {
-          hooks.set(name, cb);
-        },
-      },
-    } as never);
-
-    expect([...hooks.keys()].sort()).toEqual(["http.request", "http.response"]);
-
-    hooks.get("http.request")?.({ sessionID: "s", providerID: "p" });
-    await delay(30);
-    hooks.get("http.response")?.({ sessionID: "s", providerID: "p" });
-
-    const timing = getWireTimings().get("s");
-    expect(timing?.samples).toBe(1);
-    expect(timing?.providerID).toBe("p");
-    expect(timing?.ttfbMs ?? 0).toBeGreaterThanOrEqual(20);
-
-    await (cleanup as () => void | Promise<void>)();
-    expect(getWireTimings().size).toBe(0);
-  });
-
-  it("survives a host that exposes no session hooks", async () => {
-    const { setupServer } = await import("../v2/server.js");
-    const cleanup = setupServer({
-      options: undefined,
-      event: {
-        subscribe: () => ({
-          async *[Symbol.asyncIterator]() {},
-        }),
-      },
-    } as never);
-    expect(typeof cleanup).toBe("function");
-    await (cleanup as () => void | Promise<void>)();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Incremental counting must be numerically identical to batch counting
-// ---------------------------------------------------------------------------
-
 describe("incremental token counting", () => {
   it("matches the batch counter for every algorithm and chunking", async () => {
     const { createTokenizer, createIncrementalCounter } = await import("../tokenCounter.js");
@@ -2050,7 +2114,6 @@ describe("incremental token counting", () => {
             text,
             sum: batch.count(text),
           });
-          expect(counter.total()).toBe(batch.count(text));
         }
       }
     }
@@ -2060,10 +2123,8 @@ describe("incremental token counting", () => {
     const { createIncrementalCounter, createTokenizer } = await import("../tokenCounter.js");
     const counter = createIncrementalCounter("word");
     // "fo" + "x" is ONE word, not two.
-    counter.add("fo");
-    counter.add("x");
-    counter.add(" bar");
-    expect(counter.total()).toBe(createTokenizer("word").count("fox bar"));
+    const total = counter.add("fo") + counter.add("x") + counter.add(" bar");
+    expect(total).toBe(createTokenizer("word").count("fox bar"));
   });
 
   it("absorbs a long stream in linear time", async () => {
@@ -2119,6 +2180,19 @@ describe("tracker rates", () => {
         expect(t.getSmoothedTPS()).toBeCloseTo(700, 6);
       }
     }
+  });
+
+  it("follows a change of speed within half a second by default", async () => {
+    const { createTracker } = await import("../tracker.js");
+    const t = createTracker();
+    let at = 0;
+    const write = (tps: number, ms: number) => {
+      for (const end = at + ms; at < end; ) t.recordTokens(tps / 10, (at += 100));
+    };
+    write(100, 3000);
+    expect(t.getSmoothedTPS()).toBeCloseTo(100, 6);
+    write(20, 500);
+    expect(t.getSmoothedTPS()).toBeCloseTo(20, 6);
   });
 
   it("falls to zero once a stream stalls past the window", async () => {
@@ -2483,8 +2557,8 @@ describe("v2 accurate rates", () => {
 
     const s = meter.getSnapshots().get("s");
     expect(s?.totalTokens).toBe(875);
-    // No interval was seen, so the honest figure is the whole step: 875 tokens in 2.5s.
-    expect(s?.avgTps).toBeCloseTo(350, 6);
+    // No interval was seen, so the honest figure is the whole step up to its last output.
+    expect(s?.avgTps).toBeCloseTo(875 / 2.497, 6);
     meter.dispose();
   });
 
@@ -2644,6 +2718,8 @@ describe("v2 stalls and calibration", () => {
     const stalled = meter.getSnapshots().get("s");
     expect(stalled?.instantTps).toBe(0);
     expect(stalled?.active).toBe(true);
+    // Silent, not slow: dimmed instead of red.
+    expect(speedTier(loadConfigSync({ enableColorCoding: true }), stalled!)).toBe("idle");
     meter.dispose();
   });
 

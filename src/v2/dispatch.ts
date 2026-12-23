@@ -5,10 +5,8 @@
  * process loads a plugin package's ROOT export (verified against `opencode2` beta 17639,
  * and matching how other v2 TUI plugins lay out their package.json). So the root module
  * must serve whichever process loads it, and can only tell them apart by the context it
- * is handed:
- *
- *   TUI context    -> has `ui.slot` + `data.on`
- *   server context -> has `event.subscribe`
+ * is handed: a TUI context has `ui.slot` and `data.on`. In the server there is nothing to do
+ * (see v2/server.ts).
  *
  * The TUI module is loaded with a DYNAMIC import on purpose. Importing `@opentui/solid`
  * inside the service process throws
@@ -18,15 +16,13 @@
  * @module v2/dispatch
  */
 
-import { setupServer } from "./server.js";
-import type { V2Cleanup, V2ServerContext, V2TuiContext } from "./types.js";
+import type { V2Cleanup, V2TuiContext } from "./types.js";
 
 /** Built sibling of the root bundle. Non-literal so bundlers leave it as a runtime import. */
 const TUI_MODULE_SPECIFIER = "./tui.mjs";
 
 interface TuiModule {
   default?: { setup?: (ctx: V2TuiContext) => V2Cleanup | void };
-  setupTui?: (ctx: V2TuiContext) => V2Cleanup | void;
 }
 
 function isTuiContext(ctx: unknown): ctx is V2TuiContext {
@@ -36,27 +32,13 @@ function isTuiContext(ctx: unknown): ctx is V2TuiContext {
   );
 }
 
-function isServerContext(ctx: unknown): ctx is V2ServerContext {
-  return typeof (ctx as V2ServerContext | undefined)?.event?.subscribe === "function";
-}
-
 /**
- * Routes a v2 `setup` call to the TUI or server implementation based on the context shape.
- * Returns nothing for an unrecognised context rather than throwing, so an API change in the
- * beta degrades to "no meter" instead of a failed plugin load.
+ * Runs the TUI half when loaded by the TUI, and nothing anywhere else. An unrecognised context
+ * never throws, so an API change degrades to "no meter" instead of a failed plugin load.
  */
-export async function setupAuto(
-  ctx: V2TuiContext | V2ServerContext
-): Promise<V2Cleanup | void> {
+export async function setupAuto(ctx: unknown): Promise<V2Cleanup | void> {
   if (isTuiContext(ctx)) {
     const mod = (await import(TUI_MODULE_SPECIFIER)) as TuiModule;
-    const setup = mod.setupTui ?? mod.default?.setup;
-    return setup ? setup(ctx) : undefined;
+    return mod.default?.setup?.(ctx);
   }
-
-  if (isServerContext(ctx)) {
-    return setupServer(ctx);
-  }
-
-  return undefined;
 }

@@ -17,7 +17,11 @@
  */
 
 import { correctedAverage, createTracker } from "../tracker.js";
-import { createIncrementalCounter, type IncrementalCounter } from "../tokenCounter.js";
+import {
+  createIncrementalCounter,
+  tokenizerFor,
+  type IncrementalCounter,
+} from "../tokenCounter.js";
 import { createMetrics, type Calibration } from "./metrics.js";
 import {
   CLEANUP_INTERVAL_MS,
@@ -47,15 +51,15 @@ import type {
   V2UnknownEvent,
 } from "./types.js";
 
-/** Event types the meter reacts to. Anything else is ignored. */
-const HANDLED_EVENT_TYPES: ReadonlySet<string> = new Set<V2AnyMeterEvent["type"]>([
+/** Every event the meter reacts to; anything else is ignored. The TUI subscribes to these. */
+export const METER_EVENT_TYPES: ReadonlyArray<V2AnyMeterEvent["type"]> = [
   "session.text.delta",
   "session.reasoning.delta",
+  "session.step.started",
+  "session.step.streamed",
   "session.step.ended",
   "session.step.failed",
-  "session.usage.updated",
-  "session.idle",
-  "session.step.started",
+  "session.tool.input.started",
   "session.tool.input.delta",
   "session.tool.input.ended",
   "session.tool.called",
@@ -65,7 +69,10 @@ const HANDLED_EVENT_TYPES: ReadonlySet<string> = new Set<V2AnyMeterEvent["type"]
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
-]);
+  "session.usage.updated",
+  "session.idle",
+];
+const HANDLED_EVENT_TYPES: ReadonlySet<string> = new Set(METER_EVENT_TYPES);
 
 /** A rendered view of one session's throughput. */
 export interface V2Snapshot {
@@ -86,17 +93,10 @@ export interface V2Snapshot {
   ttftMs: number;
   /** Milliseconds this turn spent inside tool execution. */
   toolMs: number;
-  /**
-   * The model's generation rate. Tool execution happens between steps, never inside a
-   * step's measured window, so this equals the step average; kept for the dashboard.
-   */
-  generationTps: number;
   /** `providerID/modelID[#variant]`, or "default" before attribution arrives. */
   modelKey: string;
   /** Agent that produced the current step, when known. */
   agent?: string;
-  /** Calibration samples backing this model's live estimate. 0 = uncalibrated. */
-  calibrationSamples: number;
   /** True when the turn was aborted; the reading is not trustworthy. */
   interrupted: boolean;
   /** Prompt tokens served from the cache this step (provider-reported). */
@@ -138,6 +138,8 @@ type StepCacheFields = Pick<
 
 /** One settled step, emitted for durable rollups. Interrupted turns are never emitted. */
 export interface V2StepMeasurement {
+  /** The step's assistant message, unique to it. */
+  stepID: string;
   sessionID: string;
   modelKey: string;
   agent?: string;
@@ -154,6 +156,10 @@ export interface V2MeterHooks {
   readonly initialCalibration?: Readonly<Record<string, Calibration>>;
   /** A model's calibration changed; persist it so the next session starts calibrated. */
   readonly onCalibrated?: (modelKey: string, calibration: Calibration) => void;
+  /** Readings left behind by the plugin generation before a reload. */
+  readonly initialSnapshots?: ReadonlyMap<string, V2Snapshot>;
+  /** Looks up a reading a host saved earlier, so a resumed session's totals carry on. */
+  readonly savedReading?: (sessionID: string) => V2Snapshot | null | undefined;
 }
 
 export interface V2Meter {
@@ -192,7 +198,6 @@ interface SessionState {
   lastTokenAt: number | null;
   /** Wall-clock time of the most recent token; feeds snapshot `lastActivityAt`. */
   lastTokenWallAt: number | null;
-  lastPublishedAt: number;
   /**
    * Reasoning deltas arrived this step. When they did not, provider-reported reasoning
    * tokens were generated out of sight and must not be compared with what streamed.
@@ -294,12 +299,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
       ? V2_UPDATE_INTERVAL_MS
       : config.updateIntervalMs;
 
-  const algorithm =
-    config.fallbackTokenHeuristic === "words_div_0_75"
-      ? "word"
-      : config.fallbackTokenHeuristic === "chars_div_3"
-        ? "code"
-        : "heuristic";
+  const algorithm = tokenizerFor(config);
 
   const sessions = new Map<string, SessionState>();
   const metrics = createMetrics({
@@ -340,7 +340,14 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
   /** Sessions whose turn time-to-first-token has already gone to the ledger. */
   const ttftRecorded = new Set<string>();
 
-  let snapshots: ReadonlyMap<string, V2Snapshot> = new Map();
+  // Readings from before a reload come back settled: whatever was streaming then may have ended
+  // since, and nothing would ever dim a reading left active.
+  let snapshots: ReadonlyMap<string, V2Snapshot> = new Map(
+    [...(hooks?.initialSnapshots ?? [])].map(([id, reading]) => [id, { ...reading, active: false }])
+  );
+  for (const [id, reading] of snapshots) {
+    lastActivityAt.set(id, reading.lastActivityAt);
+  }
   let lastSweepAt = 0;
 
   function getSessionUsage(sessionID: string): SessionUsage {
@@ -349,7 +356,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
       // A swept session can resume while its reading is still on screen: the stale sweep
       // frees usage but keeps the snapshot. Seed the cache totals from that retained reading
       // so the session rate continues instead of restarting from zero.
-      const retained = snapshots.get(sessionID);
+      const retained = snapshots.get(sessionID) ?? hooks?.savedReading?.(sessionID);
       usage = {
         cumulativeTokens: 0,
         observedStepTokens: 0,
@@ -403,14 +410,10 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
       return state;
     }
     state = {
-      tracker: createTracker({
-        sessionId: sessionID,
-        rollingWindowMs: config.rollingWindowMs,
-      }),
+      tracker: createTracker({ rollingWindowMs: config.rollingWindowMs }),
       firstTokenAt: null,
       lastTokenAt: null,
       lastTokenWallAt: null,
-      lastPublishedAt: 0,
       lastPublishedWallAt: 0,
       firstTokenWallAt: null,
       dirty: false,
@@ -535,16 +538,14 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
   }
 
   /** Fields derived from turn decomposition and attribution. */
-  function derivedFields(sessionID: string, avgTps: number) {
+  function derivedFields(sessionID: string) {
     const turn = metrics.turnOf(sessionID);
     const attribution = metrics.attributionOf(sessionID);
     return {
       ttftMs: turn.ttftMs,
       toolMs: turn.toolMs,
-      generationTps: avgTps,
       modelKey: attribution.key,
       agent: attribution.agent,
-      calibrationSamples: metrics.samplesOf(sessionID),
       interrupted: turn.interrupted,
     };
   }
@@ -563,17 +564,15 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
     }
 
     clearPublishTimer(sessionID);
-    state.lastPublishedAt = now;
     state.lastPublishedWallAt = Date.now();
     state.dirty = false;
-    const avgTps = state.tracker.getAverageTPS();
     mutateSnapshots((draft) => {
       draft.set(sessionID, {
         sessionID,
         lastActivityAt: state.lastTokenWallAt ?? Date.now(),
         startedAt: sessionSpawnAt.get(sessionID) ?? state.firstTokenAt ?? now,
         instantTps: state.tracker.getSmoothedTPS(),
-        avgTps,
+        avgTps: state.tracker.getAverageTPS(),
         totalTokens,
         elapsedMs: state.tracker.getElapsedMs(),
         active,
@@ -582,16 +581,11 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
         cacheWriteTokens: state.cacheWriteTokens,
         inputTokens: state.inputTokens,
         ...sessionCacheFields(sessionID),
-        ...derivedFields(sessionID, avgTps),
+        ...derivedFields(sessionID),
       });
     });
   }
 
-  /**
-   * Publishes terminal stats for a completed turn.
-   * `totalTokens` is provider-reported where available, so the final figure is exact
-   * rather than heuristic.
-   */
   /**
    * Tokens billed to the session that no step accounted for.
    *
@@ -612,8 +606,9 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
    *
    * The rate comes from what streamed, timed by when it streamed, corrected by the provider's
    * count when the two agree (see correctedAverage). A step too short to time (one chunk, or
-   * none) falls back to its whole duration from step start. That includes time to first
-   * token, so it reads low rather than high.
+   * none) falls back to its duration from step start to its last output. That includes time to
+   * first token, so it reads low rather than high. It must not run to the step's end: the step
+   * stays open while its tool runs, and a minute-long command would read as 1 TPS.
    */
   function settledReading(
     sessionID: string,
@@ -633,7 +628,8 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
       };
     }
     const startedAt = stepStartedAt.get(sessionID);
-    const elapsedMs = startedAt !== undefined ? Math.max(0, endedAt - startedAt) : 0;
+    const lastOutputAt = state?.lastTokenAt ?? endedAt;
+    const elapsedMs = startedAt !== undefined ? Math.max(0, lastOutputAt - startedAt) : 0;
     return {
       totalTokens,
       avgTps: elapsedMs > 0 ? totalTokens / (elapsedMs / 1000) : 0,
@@ -641,6 +637,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
     };
   }
 
+  /** Publishes a settled step. The provider's token count makes the final total exact. */
   function publishFinal(
     sessionID: string,
     reading: { totalTokens: number; avgTps: number; elapsedMs: number },
@@ -673,7 +670,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
         overheadTokens,
         ...cacheFields,
         ...sessionCacheFields(sessionID),
-        ...derivedFields(sessionID, avgTps),
+        ...derivedFields(sessionID),
       });
     });
     return true;
@@ -741,6 +738,20 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
       });
     });
     return true;
+  }
+
+  /**
+   * There is no output to measure for now: the model is writing a tool call, whose text arrives
+   * only once complete (up to 6s later in live sessions), its stream ended, or a tool is running,
+   * which can take minutes.
+   *
+   * Left live, the reading would decay to 0.0 and turn red, as if the model were slow. It freezes
+   * at its average instead, and any later output makes it live again.
+   */
+  function pauseStream(sessionID: string, now: number): void {
+    clearStallTimer(sessionID);
+    clearPublishTimer(sessionID);
+    persistIdleSnapshot(sessionID, now);
   }
 
   /**
@@ -949,7 +960,9 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
   }
 
   function handleToolCalled(event: V2SessionToolCalled): void {
-    metrics.onToolCalled(event.data.sessionID, event.data.id, eventTime(event, Date.now()));
+    const at = eventTime(event, Date.now());
+    metrics.onToolCalled(event.data.sessionID, event.data.id, at);
+    pauseStream(event.data.sessionID, at);
   }
 
   function handleToolSettled(event: V2SessionToolSettled): void {
@@ -962,10 +975,16 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
   }
 
   function handleExecutionSettled(event: V2SessionExecutionSettled): void {
-    metrics.onExecutionSettled(
-      event.data.sessionID,
-      event.type === "session.execution.interrupted"
-    );
+    const { sessionID } = event.data;
+    const interrupted = event.type === "session.execution.interrupted";
+    metrics.onExecutionSettled(sessionID, interrupted);
+    // The turn's last step has already published, so an abort has to be marked on its reading.
+    const current = snapshots.get(sessionID);
+    if (interrupted && current && !current.interrupted) {
+      mutateSnapshots((draft) => {
+        draft.set(sessionID, { ...current, active: false, interrupted });
+      });
+    }
   }
 
   /**
@@ -1048,6 +1067,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
         ttftRecorded.add(sessionID);
       }
       hooks?.onStepSettled?.({
+        stepID: event.data.assistantMessageID,
         sessionID,
         modelKey: attribution.key,
         agent: attribution.agent,
@@ -1093,6 +1113,10 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
           break;
         case "session.step.started":
           handleStepStarted(event);
+          break;
+        case "session.tool.input.started":
+        case "session.step.streamed":
+          pauseStream(event.data.sessionID, eventTime(event, now));
           break;
         case "session.tool.called":
           handleToolCalled(event);

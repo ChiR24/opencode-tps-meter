@@ -118,49 +118,8 @@ export interface V2UnknownEvent {
 }
 
 // =============================================================================
-// Server plugin context (`@opencode-ai/plugin`)
+// Plugin modules
 // =============================================================================
-
-/**
- * v2 server plugin context.
- *
- * Note `event.subscribe()` returns an AsyncIterable, not a callback registration —
- * a deliberate difference from both v1's `event` hook and v2's TUI `data.on`.
- */
-export interface V2ServerContext {
-  readonly app?: {
-    readonly name: string;
-    readonly version: string;
-    readonly channel: string;
-  };
-  readonly options?: Readonly<Record<string, unknown>>;
-  readonly event: {
-    readonly subscribe: (
-      requestOptions?: { signal?: AbortSignal }
-    ) => AsyncIterable<V2UnknownEvent>;
-  };
-  /**
-   * Provider-dispatch hooks. `http.response` fires when response HEADERS arrive, which is
-   * the only place a true wire-level time-to-first-byte can be measured — it sits below the
-   * streaming pipeline the TUI observes. v1 exposed nothing comparable.
-   */
-  readonly session?: {
-    readonly hook: (
-      name: "http.request" | "http.response",
-      callback: (input: V2HttpHookInput) => void | Promise<void>
-    ) => unknown;
-  };
-}
-
-/** Payload handed to the provider HTTP hooks. */
-export interface V2HttpHookInput {
-  readonly sessionID?: string;
-  readonly providerID?: string;
-  /** Present on http.request. Body is a one-shot stream: never read it here. */
-  readonly request?: unknown;
-  /** Present on http.response. Body is a one-shot stream: never read it here. */
-  readonly response?: unknown;
-}
 
 /** Cleanup returned from a v2 `setup` function. */
 export type V2Cleanup = () => Promise<void> | void;
@@ -187,12 +146,6 @@ export interface V2ResolvedTheme {
       Record<"error" | "warning" | "success" | "info", { readonly default: V2Rgba }>
     >;
   };
-}
-
-/** Reactive props published by the `prompt.footer.*` slots. */
-export interface V2PromptFooterInput {
-  readonly sessionID?: string;
-  readonly mode: "normal" | "shell";
 }
 
 /**
@@ -325,10 +278,14 @@ export type V2SessionStepStarted = V2Envelope<
   }
 >;
 
-/** The model began generating a tool call's arguments. */
-export type V2SessionToolInputStarted = V2Envelope<
-  "session.tool.input.started",
-  { sessionID: string; assistantMessageID?: string; id: string; name?: string }
+/**
+ * The text has stopped. `tool.input.started`: the model is writing a tool call, whose arguments
+ * most providers deliver only once complete. `step.streamed`: its stream ended; `step.ended`
+ * follows once the step's tools have run, which can be minutes later. Older hosts lack the latter.
+ */
+export type V2SessionStreamPaused = V2Envelope<
+  "session.tool.input.started" | "session.step.streamed",
+  { sessionID: string }
 >;
 
 /**
@@ -384,8 +341,8 @@ export type V2SessionExecutionSettled = V2Envelope<
 /** Extended union the meter consumes for Tier 2 metrics. */
 export type V2ExtendedEvent =
   | V2SessionStepStarted
+  | V2SessionStreamPaused
   | V2SessionStepFailed
-  | V2SessionToolInputStarted
   | V2SessionToolInputDelta
   | V2SessionToolInputEnded
   | V2SessionToolCalled

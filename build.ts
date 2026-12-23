@@ -48,9 +48,9 @@ async function build(): Promise<void> {
     process.exit(1);
   }
 
-  // Build CommonJS output
+  // Only the package root is exported as CommonJS (`require` in package.json).
   const cjsResult = await Bun.build({
-    entrypoints,
+    entrypoints: [path.join(srcDir, "index.ts")],
     outdir: outDir,
     root: srcDir,
     format: "cjs",
@@ -114,9 +114,8 @@ async function build(): Promise<void> {
   console.log("  - dist/index.mjs (ESM)");
   console.log("  - dist/index.js (CommonJS - OpenCode compatible)");
   console.log("  - dist/tui.mjs (TUI plugin)");
-  console.log("  - dist/tui.js (internal CommonJS TUI artifact, not package-exported)");
-  console.log("  - dist/v2/server.mjs (opencode2 server plugin)");
-  console.log("  - dist/v2/tui.mjs (opencode2 TUI plugin)");
+  console.log("  - dist/v2/server.mjs (server half on its own)");
+  console.log("  - dist/v2/tui.mjs (TUI half on its own)");
   console.log("  - dist/index.d.ts (TypeScript declarations)");
   console.log("  - dist/tui.d.ts (TUI declarations)");
 }

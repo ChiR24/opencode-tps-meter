@@ -49,9 +49,16 @@ export interface LedgerData {
    * its first token, instead of running uncalibrated until its first step settles.
    */
   calibration?: Record<string, CalibrationEntry>;
+  /** The latest steps folded in, so that a step is counted once (see record). */
+  recentSteps?: string[];
 }
 
+/** Steps remembered for that: far more than settle between two terminals writing the same one. */
+const MAX_RECENT_STEPS = 64;
+
 export interface StepMeasurement {
+  /** Unique to the step: its assistant message. */
+  stepID?: string;
   modelKey: string;
   tokens: number;
   generationMs: number;
@@ -141,7 +148,7 @@ export function createLedger(storage?: V2Storage): V2Ledger {
 
   return {
     record(measurement) {
-      const { modelKey, tokens, generationMs, cost, ttftMs } = measurement;
+      const { stepID, modelKey, tokens, generationMs, cost, ttftMs } = measurement;
       if (!modelKey || tokens <= 0 || generationMs <= 0) {
         return;
       }
@@ -151,6 +158,15 @@ export function createLedger(storage?: V2Storage): V2Ledger {
       }
 
       mutate((draft) => {
+        // Every open terminal gets every session's events, so each of them records this step in
+        // the one ledger they share. Only the first may count.
+        if (stepID) {
+          const recent = draft.recentSteps ?? [];
+          if (recent.includes(stepID)) {
+            return;
+          }
+          draft.recentSteps = [...recent, stepID].slice(-MAX_RECENT_STEPS);
+        }
         if (!draft.models) {
           draft.models = {};
         }

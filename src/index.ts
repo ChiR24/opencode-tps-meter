@@ -1,1001 +1,432 @@
 /**
- * OpenCode TPS Meter Plugin
+ * OpenCode TPS Meter Plugin: the package root.
  *
- * A live tokens-per-second meter for tracking AI token throughput in OpenCode.
+ * One module serves both hosts: `server` is the v1 server plugin (the legacy toasts), and
+ * `setup` is what v2 calls (see src/v2/dispatch.ts).
  *
  * @module opencode-tps-meter
  */
 
+import { agentNameFromMessage } from "./agentName.js";
+import { defaultConfig, loadConfigSync } from "./config.js";
+import {
+  CLEANUP_INTERVAL_MS,
+  COUNTABLE_PART_TYPES,
+  INVALID_FINISH_REASONS,
+  MAX_MESSAGE_AGE_MS,
+} from "./constants.js";
+import {
+  createIncrementalCounter,
+  createTokenizer,
+  tokenizerFor,
+  type IncrementalCounter,
+} from "./tokenCounter.js";
+import { correctedAverage, createTracker } from "./tracker.js";
 import type {
+  AgentDisplayState,
+  Config,
+  Logger,
+  MessageEvent,
   PluginContext,
   PluginHandlers,
-  MessageEvent,
-  Config,
-  Part,
-  ToolState,
-  AgentIdentity,
-  AgentDisplayState,
+  TPSTracker,
 } from "./types.js";
-import { agentNameFromMessage } from "./agentName.js";
-import { correctedAverage, createTracker } from "./tracker.js";
 import { createUIManager } from "./ui.js";
-import { createTokenizer, createIncrementalCounter, type IncrementalCounter } from "./tokenCounter.js";
-import { loadConfigSync, defaultConfig } from "./config.js";
 import { setupAuto as setupV2 } from "./v2/dispatch.js";
-import type { V2Cleanup, V2ServerContext, V2TuiContext } from "./v2/types.js";
-import {
-  INVALID_FINISH_REASONS,
-  COUNTABLE_PART_TYPES,
-  MAX_MESSAGE_AGE_MS,
-  CLEANUP_INTERVAL_MS,
-} from "./constants.js";
-
-function createNoopUIManager(): ReturnType<typeof createUIManager> {
-  return {
-    updateDisplay: () => {},
-    showFinalStats: () => {},
-    clear: () => {},
-    setUpdateInterval: () => {},
-  };
-}
+import type { V2Cleanup } from "./v2/types.js";
 
 /**
- * Helper function to safely stringify any value
+ * Never `console.*`: the SDK spawns the TUI with inherited stdio, so console output lands on top
+ * of it and corrupts the screen.
  */
-function stringifyValue(value: unknown): string {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (value === null || value === undefined) {
-    return "";
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return "";
-  }
+const SILENT_LOGGER: Logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+interface MessageState {
+  tracker: TPSTracker;
+  firstTokenAt: number;
+  lastTokenAt: number;
+  /** A reasoning part produced tokens; otherwise reported reasoning was never streamed. */
+  sawReasoning: boolean;
+}
+
+interface SessionState {
+  /** Everything the session streamed; the main toast line describes the primary's. */
+  aggregate: TPSTracker;
+  firstTokenAt: number | null;
+  messages: Map<string, MessageState>;
 }
 
 /**
- * Extracts text content from tool state
- */
-function extractToolStateText(state?: ToolState): string {
-  if (!state) {
-    return "";
-  }
-  const parts: string[] = [];
-  if (typeof state.raw === "string") {
-    parts.push(state.raw);
-  }
-  if (typeof state.output === "string") {
-    parts.push(state.output);
-  }
-  if (typeof state.error === "string") {
-    parts.push(state.error);
-  }
-  if (state.input && typeof state.input === "object") {
-    parts.push(stringifyValue(state.input));
-  }
-  if (typeof state.title === "string") {
-    parts.push(state.title);
-  }
-  return parts.filter((value) => value.length > 0).join("\n");
-}
-
-/**
- * Extracts text content from a message part
- */
-function extractPartText(part: Part): string {
-  // Validate part structure
-  if (!part || typeof part !== "object") {
-    return "";
-  }
-
-  // Validate part type exists and is a string
-  if (!part.type || typeof part.type !== "string") {
-    return stringifyValue(part);
-  }
-
-  switch (part.type) {
-    case "text":
-    case "reasoning":
-      return part.text ?? part.reasoning ?? "";
-    case "subtask":
-      return [part.prompt, part.description, part.command]
-        .filter((value) => typeof value === "string" && value.length > 0)
-        .join("\n");
-    case "tool":
-      return extractToolStateText(part.state);
-    case "file":
-      return [
-        part.source?.text?.value,
-        part.filename,
-        part.url,
-        part.source?.path,
-        part.source?.name,
-        part.source?.uri,
-      ]
-        .filter((value) => typeof value === "string" && value.length > 0)
-        .join("\n");
-    case "snapshot":
-    case "step-start":
-      return part.snapshot ?? "";
-    case "step-finish":
-      return [part.reason, part.snapshot]
-        .filter((value) => typeof value === "string" && value.length > 0)
-        .join("\n");
-    case "patch":
-      return Array.isArray(part.files) ? part.files.join("\n") : "";
-    case "agent":
-      return [part.name, part.source?.text?.value]
-        .filter((value) => typeof value === "string" && value.length > 0)
-        .join("\n");
-    case "retry":
-      return stringifyValue(part.error);
-    case "compaction":
-      return part.auto ? "compaction:auto" : "compaction";
-    default:
-      return stringifyValue(part);
-  }
-}
-
-/**
- * Main plugin function that initializes the TPS meter
+ * v1 server plugin: shows the meter as toasts, for hosts without the TUI slot.
  *
- * @param {PluginContext} context - Plugin context from OpenCode framework
- * @returns {PluginHandlers | Record<string, never>} - Event handlers or empty object if disabled
+ * Only with `toastFallback` on. Otherwise the footer in the TUI plugin does the work, and
+ * counting every session's text here would be for nothing.
  */
-function TpsMeterPlugin(
-  context: PluginContext
-): PluginHandlers | Record<string, never> {
-  // Create safe logger fallback - handle missing context entirely
-  // CRITICAL: Use no-op functions instead of console.* to prevent TUI log leak during resize
-  // The SDK spawns TUI with stdio: "inherit" which causes console output to bypass
-  // the TUI's managed output and corrupt the screen during redraw operations
-  const safeContext = context || {};
-  const logger = safeContext.logger || {
-    debug: () => {},
-    info: () => {},
-    warn: () => {},
-    error: () => {}
-  };
+function TpsMeterPlugin(context: PluginContext): PluginHandlers | Record<string, never> {
+  const safeContext: Partial<PluginContext> = context || {};
+  const logger = safeContext.logger || SILENT_LOGGER;
 
-  // Load configuration from all sources (synchronous)
-  let config: Config | undefined;
+  let config: Config;
   try {
     config = loadConfigSync();
   } catch (error) {
-    logger.warn('[TpsMeter] Failed to load config, using defaults:', error instanceof Error ? error.message : String(error));
+    logger.warn("[TpsMeter] Failed to load config, using defaults:", String(error));
     config = defaultConfig;
   }
 
-  // Ensure config is defined (handle edge case where loadConfigSync returns undefined)
-  if (!config) {
-    logger.warn('[TpsMeter] Config is undefined, using defaults');
-    config = defaultConfig;
-  }
-
-  // If disabled, return empty handlers
   if (!config.enabled) {
     logger.debug("[TpsMeter] Plugin disabled by configuration");
     return {};
   }
-
-  // Initialize tracking components
-  type TrackerInstance = ReturnType<typeof createTracker>;
-
-  interface TrackerMetadata {
-    agent?: AgentIdentity;
-    agentId?: string;
-    agentType?: string;
-    name?: string;
+  if (!config.toastFallback) {
+    return { event: async () => {} };
   }
 
-  interface MessageTrackerState {
-    /** Composite key for this tracker (sessionId:messageId) */
-    key: string;
-    /** The message ID this tracker is associated with */
-    messageId: string;
-    tracker: TrackerInstance;
-    label: string;
-    firstTokenAt: number | null;
-    lastUpdated: number;
-    /** A reasoning part produced tokens; otherwise reported reasoning was never streamed. */
-    sawReasoning?: boolean;
-    /** Agent metadata - may not be populated for cross-session agents */
-    agent?: AgentIdentity;
-    agentId?: string;
-    agentType?: string;
-  }
+  const ui = createUIManager(safeContext.client || {}, config);
+  const algorithm = tokenizerFor(config);
+  const tokenizer = createTokenizer(algorithm);
 
-  interface SessionTrackingState {
-    aggregate: TrackerInstance;
-    aggregateFirstTokenAt: number | null;
-    messageTrackers: Map<string, MessageTrackerState>;
-  }
-
-  const sessionTrackers = new Map<string, SessionTrackingState>();
+  const sessions = new Map<string, SessionState>();
   /**
-   * Per-part stream state.
-   *
-   * Part-type keys hold accumulated TEXT, because the `message.part.updated` path diffs a
-   * full part against what deltas already counted. The `:live` key instead holds an
-   * incremental counter: it was only ever read to compute a token difference, and doing that
-   * by re-counting the whole accumulated string is O(total) per delta — 1.6s of blocking work
-   * across a 62k-character response under the word heuristic.
-   *
-   * Both live in one map so the existing prefix-based cleanup collects them together.
+   * Per-part stream state, by session. Part-type keys hold accumulated TEXT, because
+   * `message.part.updated` diffs a full part against what deltas already counted. The `:live`
+   * key holds an incremental counter instead: re-counting the whole text per delta was O(n^2).
    */
   const partTextCache = new Map<string, Map<string, string | IncrementalCounter>>();
-  const messageTokenCache = new Map<string, Map<string, number>>();
-  const messageRoleCache = new Map<
-    string,
-    Map<string, "user" | "assistant" | "system">
-  >();
-  
-  // Cache agent names per session (from message.updated events)
-  // Key: sessionId, Value: agent name (e.g., "explore", "librarian", "build")
-  const sessionAgentNameCache = new Map<string, string>();
-  
-  // Cache agent names per MESSAGE (from message.updated events)
-  // Key: messageId, Value: agent name (e.g., "explore", "librarian", "build")
-  // This is the PRIMARY cache for agent identification since parts don't have agent metadata
-  const messageAgentCache = new Map<string, string>();
-  
-  // Track the PRIMARY session ID explicitly
-  // Primary = the FIRST session that receives assistant tokens (main chat)
-  // Background agents run in DIFFERENT sessions, so they won't overwrite this
+  const messageRoles = new Map<string, Map<string, string>>();
+  /** Agent names ride on message payloads only; parts never carry them. */
+  const messageAgents = new Map<string, string>();
+  const sessionAgents = new Map<string, string>();
+  /** The first session to stream: the main chat. Subagents run in sessions of their own. */
   let primarySessionId: string | null = null;
-  
-  // Timer-based fallback to show TPS even when stream pauses
-  // Maps sessionId -> timer handle
-  const pendingDisplayTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  
-  // Config is guaranteed to be defined (either from loadConfigSync or defaultConfig in catch)
-  const resolvedConfig: Config = config;
-  
-  const ui = resolvedConfig.toastFallback
-    ? createUIManager(safeContext.client || {}, resolvedConfig)
-    : createNoopUIManager();
-  const tokenizerAlgorithm =
-    resolvedConfig.fallbackTokenHeuristic === "words_div_0_75"
-      ? "word"
-      : resolvedConfig.fallbackTokenHeuristic === "chars_div_3"
-        ? "code"
-        : "heuristic";
-  const tokenizer = createTokenizer(tokenizerAlgorithm);
+  /** Per session: shows the first reading even if the stream pauses before the next part. */
+  const displayTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** How recent a message's last token must be for it to be on screen. */
+  const activityWindow = Math.max(config.rollingWindowMs, config.initialDisplayDelayMs * 4);
+  let lastSweepAt = 0;
 
   logger.info("[TpsMeter] Plugin initialized and ready");
 
-  /**
-   * Gets or creates a tracker for the given session ID
-   * @param {string} sessionId - Session identifier
-   * @returns {TPSTracker} - Tracker instance for the session
-   */
-  function getOrCreateSessionState(sessionId: string): SessionTrackingState {
-    let state = sessionTrackers.get(sessionId);
-    if (!state) {
-      state = {
-        aggregate: createTracker({
-          sessionId,
-          rollingWindowMs: resolvedConfig.rollingWindowMs,
-        }),
-        aggregateFirstTokenAt: null,
-        messageTrackers: new Map<string, MessageTrackerState>(),
-      };
-      sessionTrackers.set(sessionId, state);
-      logger.debug(`[TpsMeter] Created tracker for session: ${sessionId}`);
-    }
-    return state;
-  }
-
-  function abbreviateId(id: string): string {
-    if (!id) return id;
-    // Strip common prefixes like "msg_" that all IDs share — show the differentiating part
-    let stripped = id;
-    if (stripped.startsWith("msg_")) {
-      stripped = stripped.slice(4);
-    }
-    if (stripped.length <= 6) return stripped;
-    return `${stripped.slice(0, 6)}…`;
-  }
-
-  /**
-   * Builds a composite tracker key from session and message.
-   * Key format: `${sessionId}:${messageId}`
-   * 
-   * NOTE: We no longer include agentId or partId in the key because:
-   * 1. Parts don't have agent metadata (OpenCode SDK limitation)
-   * 2. Using partId fragments tokens across multiple trackers for same message
-   * 3. One tracker per message is correct - agent name comes from messageAgentCache
-   */
-  function buildTrackerKey(
-    sessionId: string,
-    messageId: string
-  ): string {
-    return `${sessionId}:${messageId}`;
-  }
-
-  function getOrCreateMessageTrackerState(
-    sessionId: string,
-    messageId: string,
-    metadata?: TrackerMetadata
-  ): MessageTrackerState {
-    const sessionState = getOrCreateSessionState(sessionId);
-    const key = buildTrackerKey(sessionId, messageId);
-    let trackerState = sessionState.messageTrackers.get(key);
-    
-    // Get agent name from messageAgentCache (populated by message.updated events)
-    const cachedAgentName = messageAgentCache.get(messageId);
-    
-    // Build label - prefer cached agent name over metadata (which is usually empty from parts)
-    const agentName = cachedAgentName || 
-      metadata?.agent?.type ||
-      metadata?.agentType ||
-      metadata?.agent?.name ||
-      null;
-    
-    const nextLabel = agentName 
-      ? `${agentName}(${abbreviateId(messageId)})`
-      : abbreviateId(messageId);
-    
-    if (!trackerState) {
-      trackerState = {
-        key,
-        messageId,
-        tracker: createTracker({
-          sessionId: key,
-          rollingWindowMs: resolvedConfig.rollingWindowMs,
-        }),
-        label: nextLabel,
+  function sessionOf(sessionId: string): SessionState {
+    let session = sessions.get(sessionId);
+    if (!session) {
+      session = {
+        aggregate: createTracker({ rollingWindowMs: config.rollingWindowMs }),
         firstTokenAt: null,
-        lastUpdated: 0,
-        agent: metadata?.agent,
-        agentId: metadata?.agentId,
-        agentType: metadata?.agentType,
+        messages: new Map(),
       };
-      sessionState.messageTrackers.set(key, trackerState);
-    } else if (trackerState.label !== nextLabel && nextLabel) {
-      // Update label if we now have agent info
-      trackerState.label = nextLabel;
+      sessions.set(sessionId, session);
     }
-
-    if (metadata?.agent) {
-      trackerState.agent = metadata.agent;
-    }
-    if (metadata?.agentId) {
-      trackerState.agentId = metadata.agentId;
-    }
-    if (metadata?.agentType) {
-      trackerState.agentType = metadata.agentType;
-    }
-
-    return trackerState;
+    return session;
   }
 
-  /**
-   * Shows the main toast line, which always describes the PRIMARY session.
-   *
-   * It used to be computed from whichever session's chunk had just arrived, so a subagent's
-   * event briefly relabelled that subagent's rate as the main one. Returns false while the
-   * primary has no measurable rate yet, so the caller can fall back to agent lines alone.
-   */
-  function showPrimaryLine(agents: AgentDisplayState[]): boolean {
-    const primary = primarySessionId ? sessionTrackers.get(primarySessionId)?.aggregate : undefined;
-    if (!primary?.isRateReady()) {
-      return false;
-    }
-    const liveTps = primary.getSmoothedTPS();
-    if (liveTps < resolvedConfig.minVisibleTPS) {
-      return false;
-    }
-    ui.updateDisplay(
-      liveTps,
-      primary.getAverageTPS(),
-      primary.getTotalTokens(),
-      primary.getElapsedMs(),
-      agents
-    );
-    return true;
+  /** The part of a message id that tells it apart; every id shares the `msg_` prefix. */
+  function abbreviateId(id: string): string {
+    const stripped = id.startsWith("msg_") ? id.slice(4) : id;
+    return stripped.length <= 6 ? stripped : `${stripped.slice(0, 6)}…`;
   }
 
-  /**
-   * Gets ALL active background agents across ALL sessions.
-   * Uses messageAgentCache (keyed by messageId) to get agent names.
-   * Uses messageId (not sessionId) for unique identifiers to prevent collisions.
-   * 
-   * Background agents are identified by:
-   * 1. Cross-session: sessionId !== primarySessionId
-   * 2. Same-session: Has cached agent name in messageAgentCache (not the primary message)
-   */
-  function getAllActiveAgentsGlobally(now: number): AgentDisplayState[] {
-    const activityWindow = Math.max(
-      resolvedConfig.rollingWindowMs,
-      resolvedConfig.initialDisplayDelayMs * 4
-    );
+  /** Subagents streaming right now: messages in any session but the primary. */
+  function activeAgents(now: number): AgentDisplayState[] {
     const entries: AgentDisplayState[] = [];
-
-    for (const [sessionId, sessionState] of sessionTrackers) {
-      for (const [trackerKey, trackerState] of sessionState.messageTrackers) {
-        if (!trackerState.firstTokenAt) continue;
-        if (now - trackerState.lastUpdated > activityWindow) continue;
-        
-        // Background agents run in a different session from the primary
-        const isCrossSession = sessionId !== primarySessionId;
-        if (!isCrossSession) continue;
-        
-        // Get agent name from messageAgentCache (primary source)
-        const cachedAgentName = messageAgentCache.get(trackerState.messageId);
-        
-        // Get agent name from cache or fallback
-        const agentName = cachedAgentName || 
-          sessionAgentNameCache.get(sessionId) || 
-          "bg";
-        
-        // Use messageId for unique identifier (prevents collision when sessions share IDs)
-        const identifier = abbreviateId(trackerState.messageId);
-        const label = `${agentName}(${identifier})`;
-        
+    for (const [sessionId, session] of sessions) {
+      if (sessionId === primarySessionId) {
+        continue;
+      }
+      for (const [messageId, message] of session.messages) {
+        if (now - message.lastTokenAt > activityWindow) {
+          continue;
+        }
+        const name = messageAgents.get(messageId) || sessionAgents.get(sessionId) || "bg";
         entries.push({
-          id: trackerKey,
-          label,
-          instantTps: trackerState.tracker.getSmoothedTPS(),
-          avgTps: trackerState.tracker.getAverageTPS(),
-          totalTokens: trackerState.tracker.getTotalTokens(),
-          elapsedMs: now - trackerState.firstTokenAt,
+          id: `${sessionId}:${messageId}`,
+          label: `${name}(${abbreviateId(messageId)})`,
+          instantTps: message.tracker.getSmoothedTPS(),
+          avgTps: message.tracker.getAverageTPS(),
+          totalTokens: message.tracker.getTotalTokens(),
+          elapsedMs: now - message.firstTokenAt,
         });
       }
     }
-
-    entries.sort((a, b) => b.instantTps - a.instantTps);
-    
-    // Debug logging for background agents
-    if (entries.length > 0) {
-      logger.debug(`[TpsMeter] getAllActiveAgentsGlobally found ${entries.length} agents: ${entries.map(e => `${e.label}@${e.instantTps.toFixed(1)}`).join(", ")}`);
-    }
-    
-    return entries;
+    return entries.sort((a, b) => b.instantTps - a.instantTps);
   }
-  
+
   /**
-   * Checks if the primary session is currently active.
-   * Only considers trackers WITHOUT agent metadata as primary activity.
+   * Shows the primary session's line with the subagents below it, or the subagents alone while
+   * the primary is quiet or has no measurable rate yet.
    */
-  function isPrimarySessionActive(now: number): boolean {
-    if (!primarySessionId) return false;
-    
-    const sessionState = sessionTrackers.get(primarySessionId);
-    if (!sessionState) return false;
-    
-    const activityWindow = Math.max(
-      resolvedConfig.rollingWindowMs,
-      resolvedConfig.initialDisplayDelayMs * 4
+  function show(now: number): void {
+    const agents = activeAgents(now);
+    const primary = primarySessionId ? sessions.get(primarySessionId) : undefined;
+    const aggregate = primary?.aggregate;
+    const streaming = [...(primary?.messages.values() ?? [])].some(
+      (message) => now - message.lastTokenAt <= activityWindow
     );
-    
-    for (const trackerState of sessionState.messageTrackers.values()) {
-      if (trackerState.firstTokenAt && now - trackerState.lastUpdated <= activityWindow) {
-        return true;
+    if (streaming && aggregate?.isRateReady() && aggregate.getSmoothedTPS() >= config.minVisibleTPS) {
+      ui.updateDisplay(
+        aggregate.getSmoothedTPS(),
+        aggregate.getAverageTPS(),
+        aggregate.getTotalTokens(),
+        aggregate.getElapsedMs(),
+        agents
+      );
+    } else if (agents.length > 0) {
+      ui.updateDisplay(0, 0, 0, 0, agents);
+    }
+  }
+
+  function clearDisplayTimer(sessionId: string): void {
+    clearTimeout(displayTimers.get(sessionId));
+    displayTimers.delete(sessionId);
+  }
+
+  /** Drops a message's trackers and cached text. */
+  function forgetMessage(sessionId: string, messageId: string): void {
+    messageRoles.get(sessionId)?.delete(messageId);
+    const parts = partTextCache.get(sessionId);
+    for (const key of parts?.keys() ?? []) {
+      if (key.startsWith(`${messageId}:`)) {
+        parts?.delete(key);
       }
     }
-    return false;
+    const session = sessions.get(sessionId);
+    session?.messages.delete(messageId);
+    if (session?.messages.size === 0) {
+      session.aggregate.reset();
+      session.firstTokenAt = null;
+    }
   }
 
-  function removeMessageTrackerState(
-    sessionId: string,
-    messageId: string
-  ): void {
-    const sessionState = sessionTrackers.get(sessionId);
-    if (!sessionState) {
+  /** Forgets messages that never completed: a crash, cancel or disconnect says nothing. */
+  function sweepStaleMessages(now: number): void {
+    if (now - lastSweepAt < CLEANUP_INTERVAL_MS) {
       return;
     }
-    // Remove all tracker states that share the same messageId
-    // (since multiple keys may map to the same message)
-    for (const [key, state] of sessionState.messageTrackers) {
-      if (state.messageId === messageId) {
-        sessionState.messageTrackers.delete(key);
+    lastSweepAt = now;
+    for (const [sessionId, session] of sessions) {
+      for (const [messageId, message] of [...session.messages]) {
+        if (now - message.lastTokenAt > MAX_MESSAGE_AGE_MS) {
+          forgetMessage(sessionId, messageId);
+        }
       }
     }
-    if (sessionState.messageTrackers.size === 0) {
-      sessionState.aggregate.reset();
-      sessionState.aggregateFirstTokenAt = null;
+  }
+
+  function partsOf(sessionId: string): Map<string, string | IncrementalCounter> {
+    const parts = partTextCache.get(sessionId) ?? new Map<string, string | IncrementalCounter>();
+    partTextCache.set(sessionId, parts);
+    return parts;
+  }
+
+  /** Tokens a delta adds. Also remembers its text, so a full part update adds only the rest. */
+  function countDelta(sessionId: string, messageId: string, partId: string, delta: string): number {
+    const parts = partsOf(sessionId);
+    for (const type of COUNTABLE_PART_TYPES) {
+      const key = `${messageId}:${partId}:${type}`;
+      parts.set(key, `${parts.get(key) ?? ""}${delta}`);
     }
-  }
-
-  /**
-   * Schedules a timer to show TPS display after initialDisplayDelayMs
-   * This ensures the TPS is shown even if the stream pauses or ends
-   * before another part arrives.
-   */
-  function scheduleDisplayTimer(sessionId: string): void {
-    // Clear any existing timer for this session
-    const existingTimer = pendingDisplayTimers.get(sessionId);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
-    }
-    
-    // Schedule new timer
-    const timer = setTimeout(() => {
-      pendingDisplayTimers.delete(sessionId);
-      
-      const sessionState = sessionTrackers.get(sessionId);
-      if (!sessionState || !sessionState.aggregateFirstTokenAt) {
-        return;
-      }
-      
-      const now = Date.now();
-      const elapsedSinceFirstToken = now - sessionState.aggregateFirstTokenAt;
-      
-      // Only show if enough time has passed
-      if (elapsedSinceFirstToken < resolvedConfig.initialDisplayDelayMs) return;
-      
-      // Get all agents and check primary activity
-      const allAgents = getAllActiveAgentsGlobally(now);
-      if (!(isPrimarySessionActive(now) && showPrimaryLine(allAgents)) && allAgents.length > 0) {
-        ui.updateDisplay(0, 0, 0, 0, allAgents);
-      }
-      
-      logger.debug(`[TpsMeter] Timer-triggered display for session ${sessionId}`);
-    }, resolvedConfig.initialDisplayDelayMs);
-    
-    pendingDisplayTimers.set(sessionId, timer);
-  }
-  
-  /**
-   * Clears the pending display timer for a session
-   */
-  function clearDisplayTimer(sessionId: string): void {
-    const timer = pendingDisplayTimers.get(sessionId);
-    if (timer) {
-      clearTimeout(timer);
-      pendingDisplayTimers.delete(sessionId);
-    }
-  }
-
-  /**
-   * Cleans up all trackers and UI resources
-   * Called when session goes idle
-   */
-  function cleanup(): void {
-    logger.debug("[TpsMeter] Cleaning up all trackers and UI");
-
-    // Clear all pending display timers
-    for (const timer of pendingDisplayTimers.values()) {
-      clearTimeout(timer);
-    }
-    pendingDisplayTimers.clear();
-
-    sessionTrackers.clear();
-    partTextCache.clear();
-    messageTokenCache.clear();
-    messageRoleCache.clear();
-    sessionAgentNameCache.clear();
-    messageAgentCache.clear();
-    primarySessionId = null;
-
-    ui.clear();
-  }
-
-  function getPartTextCache(sessionId: string): Map<string, string | IncrementalCounter> {
-    const sessionCache =
-      partTextCache.get(sessionId) || new Map<string, string | IncrementalCounter>();
-    partTextCache.set(sessionId, sessionCache);
-    return sessionCache;
-  }
-
-  function countTokenDifference(previousText: string, nextText: string): number {
-    return Math.max(0, tokenizer.count(nextText) - tokenizer.count(previousText));
-  }
-
-  function rememberDeltaText(sessionId: string, messageId: string, partId: string, delta: string): number {
-    const sessionCache = getPartTextCache(sessionId);
-
-    for (const partType of COUNTABLE_PART_TYPES) {
-      const key = `${messageId}:${partId}:${partType}`;
-      const existing = sessionCache.get(key);
-      sessionCache.set(key, `${typeof existing === "string" ? existing : ""}${delta}`);
-    }
-
     const liveKey = `${messageId}:${partId}:live`;
-    let counter = sessionCache.get(liveKey);
-    if (typeof counter === "string" || counter === undefined) {
-      counter = createIncrementalCounter(tokenizerAlgorithm);
-      sessionCache.set(liveKey, counter);
+    let counter = parts.get(liveKey);
+    if (counter === undefined || typeof counter === "string") {
+      counter = createIncrementalCounter(algorithm);
+      parts.set(liveKey, counter);
     }
     return counter.add(delta);
   }
 
-/**
- * Handles message.part.updated and message.part.delta events (streaming token chunks)
- *
- * message.part.updated: carries a full Part object with accumulated text
- * message.part.delta: carries only { sessionID, messageID, partID, field, delta } — no Part object
- */
-function handleMessagePartUpdated(event: MessageEvent): void {
-  const part = event.properties.part;
-  const deltaSessionId = event.properties.sessionID;
-  const deltaMessageId = event.properties.messageID;
-
-  let delta: string | undefined;
-  let partText: string | undefined;
-  let partId: string | undefined;
-  let sessionId: string;
-  let messageId: string;
-
-  if (part) {
-    // message.part.updated path — Part object present
-    if (!COUNTABLE_PART_TYPES.has(part.type)) {
-      return;
-    }
-    sessionId = part.sessionID || deltaSessionId || "default";
-    messageId = part.messageID;
-    partId = part.id;
-
-    partText = extractPartText(part);
-    if (!event.properties.delta && partText.length === 0) {
-      return;
-    }
-    if (event.properties.delta) {
-      delta = event.properties.delta;
-    } else {
-      delta = partText;
-    }
-  } else if (deltaSessionId && deltaMessageId && event.properties.delta) {
-    // message.part.delta path — no Part object, delta string is the token chunk
-    sessionId = deltaSessionId;
-    messageId = deltaMessageId;
-    partId = event.properties.partID || "delta";
-    delta = event.properties.delta;
-  } else {
-    return;
+  /** Tokens a full part adds to what was already counted for it. */
+  function countPart(sessionId: string, key: string, text: string): number {
+    const parts = partsOf(sessionId);
+    const cached = parts.get(key);
+    const previous = typeof cached === "string" ? cached : "";
+    parts.set(key, text);
+    return text.startsWith(previous)
+      ? Math.max(0, tokenizer.count(text) - tokenizer.count(previous))
+      : tokenizer.count(text);
   }
-
-  if (!delta || delta.length === 0) {
-    return;
-  }
-
-  const roleCache = messageRoleCache.get(sessionId);
-  const role = roleCache?.get(messageId);
-  if (role !== "assistant") {
-    return;
-  }
-
-  let tokenCount: number;
-  if (part && !event.properties.delta && partText !== undefined) {
-    const sessionCache = getPartTextCache(sessionId);
-    const cacheKey = `${part.messageID}:${part.id}:${part.type}`;
-    const cached = sessionCache.get(cacheKey);
-    const previousText = typeof cached === "string" ? cached : "";
-    tokenCount = partText.startsWith(previousText)
-      ? countTokenDifference(previousText, partText)
-      : tokenizer.count(partText);
-    sessionCache.set(cacheKey, partText);
-  } else {
-    tokenCount = rememberDeltaText(sessionId, messageId, partId || "delta", delta);
-  }
-
-  if (tokenCount === 0) {
-    return;
-  }
-
-  const sessionState = getOrCreateSessionState(sessionId);
-  const messageTracker = getOrCreateMessageTrackerState(sessionId, messageId);
-
-  const now = Date.now();
-  cleanupStaleMessages(now);
-
-  if (!sessionState.aggregateFirstTokenAt) {
-    sessionState.aggregateFirstTokenAt = now;
-    scheduleDisplayTimer(sessionId);
-  }
-  if (!messageTracker.firstTokenAt) {
-    messageTracker.firstTokenAt = now;
-
-    // Set as primary session if primary not set
-    if (primarySessionId === null) {
-      primarySessionId = sessionId;
-      logger.debug(`[TpsMeter] Primary session set to: ${sessionId}`);
-    }
-
-    const metaLabel = messageTracker.label;
-    const metaInfo = messageTracker.agent || messageTracker.agentId || messageTracker.agentType
-      ? `agent=${messageTracker.agent?.type ?? messageTracker.agentType ?? "?"} id=${messageTracker.agent?.id ?? messageTracker.agentId ?? "?"}`
-      : "agent=none";
-    const trackerKey = messageTracker.key;
-    const isBg = sessionId !== primarySessionId;
-    logger.debug(`[TpsMeter] Tracker initialized ${metaLabel} (${metaInfo}) session=${sessionId} primary=${primarySessionId} isBg=${isBg} key=${trackerKey} message=${messageId} part=${part?.id ?? event.properties.partID ?? "?"}`);
-  }
-  messageTracker.lastUpdated = now;
-  if (part?.type === "reasoning") {
-    messageTracker.sawReasoning = true;
-  }
-
-  sessionState.aggregate.recordTokens(tokenCount, now);
-  messageTracker.tracker.recordTokens(tokenCount, now);
-
-  const messageCache =
-    messageTokenCache.get(sessionId) || new Map<string, number>();
-  messageTokenCache.set(sessionId, messageCache);
-  const previousTokens = messageCache.get(messageId) ?? 0;
-  messageCache.set(messageId, previousTokens + tokenCount);
-
-  const smoothedTps = sessionState.aggregate.getSmoothedTPS();
-  const avgTps = sessionState.aggregate.getAverageTPS();
-  const elapsedSinceFirstToken =
-    sessionState.aggregateFirstTokenAt === null
-    ? 0
-    : Math.max(0, now - sessionState.aggregateFirstTokenAt);
-
-  if (
-    elapsedSinceFirstToken >= resolvedConfig.initialDisplayDelayMs
-  ) {
-    clearDisplayTimer(sessionId);
-
-    const allAgents = getAllActiveAgentsGlobally(now);
-    if (!(isPrimarySessionActive(now) && showPrimaryLine(allAgents)) && allAgents.length > 0) {
-      ui.updateDisplay(0, 0, 0, 0, allAgents);
-    }
-  }
-
-  logger.debug(
-    `[TpsMeter] Session ${sessionId}: +${tokenCount} tokens, TPS: ${smoothedTps.toFixed(
-      1
-    )} (avg: ${avgTps.toFixed(1)})`
-  );
-}
 
   /**
-   * Handles message.updated events (message status changes)
-   * @param {MessageEvent} event - The event data
+   * A chunk of output: `message.part.updated` carries the whole part so far (and on some hosts
+   * the delta too), `message.part.delta` only the ids and the new text.
    */
-  function handleMessageUpdated(event: MessageEvent): void {
-    const info = event.properties.info;
-    if (!info) {
+  function handlePart({ part, delta, sessionID, messageID, partID }: MessageEvent["properties"]): void {
+    if (part && !COUNTABLE_PART_TYPES.has(part.type)) {
+      return;
+    }
+    const sessionId = part ? part.sessionID || sessionID || "default" : sessionID;
+    const messageId = part ? part.messageID : messageID;
+    if (!sessionId || !messageId || messageRoles.get(sessionId)?.get(messageId) !== "assistant") {
       return;
     }
 
-    const roleCache = messageRoleCache.get(info.sessionID) || new Map();
-    messageRoleCache.set(info.sessionID, roleCache);
-    roleCache.set(info.id, info.role);
+    let tokens = 0;
+    if (delta) {
+      tokens = countDelta(sessionId, messageId, part?.id ?? partID ?? "delta", delta);
+    } else if (part) {
+      const text = part.text ?? part.reasoning ?? "";
+      tokens = countPart(sessionId, `${messageId}:${part.id}:${part.type}`, text);
+    }
+    if (tokens === 0) {
+      return;
+    }
 
-    // Cache agent name for this MESSAGE (primary source for agent identification).
-    // Shared with the v1 TUI footer so both label a session identically.
+    const now = Date.now();
+    sweepStaleMessages(now);
+    const session = sessionOf(sessionId);
+    primarySessionId ??= sessionId;
+    let message = session.messages.get(messageId);
+    if (!message) {
+      message = {
+        tracker: createTracker({ rollingWindowMs: config.rollingWindowMs }),
+        firstTokenAt: now,
+        lastTokenAt: now,
+        sawReasoning: false,
+      };
+      session.messages.set(messageId, message);
+    }
+    message.lastTokenAt = now;
+    message.sawReasoning ||= part?.type === "reasoning";
+    message.tracker.recordTokens(tokens, now);
+    session.aggregate.recordTokens(tokens, now);
+
+    if (session.firstTokenAt === null) {
+      session.firstTokenAt = now;
+      const showLater = () => {
+        displayTimers.delete(sessionId);
+        show(Date.now());
+      };
+      displayTimers.set(sessionId, setTimeout(showLater, config.initialDisplayDelayMs));
+    }
+    if (now - session.firstTokenAt >= config.initialDisplayDelayMs) {
+      clearDisplayTimer(sessionId);
+      show(now);
+    }
+
+    logger.debug(
+      `[TpsMeter] Session ${sessionId}: +${tokens} tokens, TPS: ${session.aggregate
+        .getSmoothedTPS()
+        .toFixed(1)} (avg: ${session.aggregate.getAverageTPS().toFixed(1)})`
+    );
+  }
+
+  /** A message changed: its role and agent are first seen here, and its final figures last. */
+  function handleMessage(info: NonNullable<MessageEvent["properties"]["info"]>): void {
+    const sessionId = info.sessionID;
+    const roles = messageRoles.get(sessionId) ?? new Map<string, string>();
+    messageRoles.set(sessionId, roles.set(info.id, info.role));
+
+    // Shared with the v1 TUI footer, so both label a session identically.
     const agentName = agentNameFromMessage(info);
-
     if (agentName) {
-      // Cache by MESSAGE ID (primary) - this is how we identify agents from parts
-      messageAgentCache.set(info.id, agentName);
-      logger.debug(`[TpsMeter] Cached agent name "${agentName}" for message ${info.id}`);
-      
-      // Also cache by session ID for backwards compatibility
-      sessionAgentNameCache.set(info.sessionID, agentName);
+      messageAgents.set(info.id, agentName);
+      sessionAgents.set(sessionId, agentName);
     }
-
-    if (info.role === "assistant") {
-      const sessionId = info.sessionID;
-      const sessionCache = partTextCache.get(sessionId);
-      const tokenCache = messageTokenCache.get(sessionId) || new Map<string, number>();
-      messageTokenCache.set(sessionId, tokenCache);
-      const outputTokens = info.tokens?.output ?? 0;
-      const reasoningTokens = info.tokens?.reasoning ?? 0;
-      const reportedTokens = outputTokens + reasoningTokens;
-      const messageId = info.id;
-
-      const messageTracker = getOrCreateMessageTrackerState(sessionId, messageId);
-      // Agent name is already cached in messageAgentCache by the code above
-
-      const previous = tokenCache.get(messageId) ?? 0;
-      const nextTokens = Math.max(previous, reportedTokens);
-      tokenCache.set(messageId, nextTokens);
-
-      if (info.time?.completed) {
-        const completedAt = info.time?.completed ?? Date.now();
-        const createdAt = info.time?.created ?? completedAt;
-        const cachedTokens = tokenCache.get(messageId) ?? 0;
-        const totalTokens = reportedTokens > 0 ? reportedTokens : cachedTokens;
-        // Rate what streamed over when it streamed (local clock on both ends), corrected by
-        // the provider's count when the two agree. A message too short to time falls back to
-        // created -> completed: both server timestamps, so the clocks never mix.
-        const streamedAvg = messageTracker.tracker.getAverageTPS();
-        const elapsedMs =
-          streamedAvg > 0
-            ? messageTracker.tracker.getElapsedMs()
-            : Math.max(0, completedAt - createdAt);
-        const avgTps =
-          streamedAvg > 0
-            ? correctedAverage(
-                streamedAvg,
-                messageTracker.tracker.getTotalTokens(),
-                // Streamed reasoning with none reported is not comparable: unused.
-                messageTracker.sawReasoning && reasoningTokens === 0
-                  ? 0
-                  : outputTokens + (messageTracker.sawReasoning ? reasoningTokens : 0)
-              )
-            : elapsedMs > 0
-              ? totalTokens / (elapsedMs / 1000)
-              : 0;
-        const hasValidFinish =
-          info.finish !== undefined &&
-          info.finish !== null &&
-          !INVALID_FINISH_REASONS.has(info.finish);
-        const shouldShowFinalStats = hasValidFinish && totalTokens > 0 && avgTps > 0;
-
-        if (shouldShowFinalStats) {
-          // Display final stats
-          ui.showFinalStats(totalTokens, avgTps, elapsedMs, {
-            read: info.tokens?.cache?.read ?? 0,
-            write: info.tokens?.cache?.write ?? 0,
-            input: info.tokens?.input ?? 0,
-          });
-
-          logger.info(
-            `[TpsMeter] Session ${sessionId} complete: ${totalTokens} tokens in ${(elapsedMs / 1000).toFixed(1)}s (avg ${avgTps.toFixed(1)} TPS)`
-          );
-        }
-      }
-
-      if (sessionCache) {
-        for (const key of sessionCache.keys()) {
-          if (key.startsWith(`${info.id}:`)) {
-            sessionCache.delete(key);
-          }
-        }
-      }
-      if (info.time?.completed) {
-        tokenCache.delete(messageId);
-        roleCache.delete(messageId);
-        removeMessageTrackerState(sessionId, messageId);
-      }
-    }
-
-    // Handle error status
     if (info.error) {
-      logger.warn(
-        `[TpsMeter] Message error for session: ${info.sessionID}`
+      logger.warn(`[TpsMeter] Message error for session: ${sessionId}`);
+    }
+    // Updates before completion must leave the text cache alone, or the next full part would
+    // count everything already streamed a second time.
+    if (info.role !== "assistant" || !info.time?.completed) {
+      return;
+    }
+
+    const message = sessions.get(sessionId)?.messages.get(info.id);
+    const output = info.tokens?.output ?? 0;
+    const reasoning = info.tokens?.reasoning ?? 0;
+    const streamed = message?.tracker.getTotalTokens() ?? 0;
+    const streamedAvg = message?.tracker.getAverageTPS() ?? 0;
+    const totalTokens = output + reasoning || streamed;
+    // Rate what streamed over when it streamed (local clock on both ends), corrected by the
+    // provider's count when the two agree. A message too short to time falls back to created ->
+    // completed: both server timestamps, so the clocks never mix.
+    let elapsedMs = message?.tracker.getElapsedMs() ?? 0;
+    let avgTps = correctedAverage(
+      streamedAvg,
+      streamed,
+      // Streamed reasoning with none reported is not comparable: unused.
+      message?.sawReasoning ? (reasoning === 0 ? 0 : output + reasoning) : output
+    );
+    if (streamedAvg <= 0) {
+      elapsedMs = Math.max(0, info.time.completed - (info.time.created ?? info.time.completed));
+      avgTps = elapsedMs > 0 ? totalTokens / (elapsedMs / 1000) : 0;
+    }
+
+    if (info.finish && !INVALID_FINISH_REASONS.has(info.finish) && totalTokens > 0 && avgTps > 0) {
+      ui.showFinalStats(totalTokens, avgTps, elapsedMs, {
+        read: info.tokens?.cache?.read ?? 0,
+        write: info.tokens?.cache?.write ?? 0,
+        input: info.tokens?.input ?? 0,
+      });
+      logger.info(
+        `[TpsMeter] Session ${sessionId} complete: ${totalTokens} tokens in ${(elapsedMs / 1000).toFixed(1)}s (avg ${avgTps.toFixed(1)} TPS)`
       );
     }
+    messageAgents.delete(info.id);
+    forgetMessage(sessionId, info.id);
   }
 
-  /**
-   * Handles session.idle events (session cleanup)
-   * @param {MessageEvent} event - The event data
-   */
-  function handleSessionIdle(event: MessageEvent): void {
-    const sessionId = event.properties.sessionID || "default";
+  function handleIdle(sessionId: string): void {
     logger.debug(`[TpsMeter] Session idle: ${sessionId}`);
-
-    // Clear any pending display timer
     clearDisplayTimer(sessionId);
-
-    // Remove tracker for this specific session
-    sessionTrackers.delete(sessionId);
+    sessions.delete(sessionId);
     partTextCache.delete(sessionId);
-    messageTokenCache.delete(sessionId);
-    messageRoleCache.delete(sessionId);
-    sessionAgentNameCache.delete(sessionId);
-
-    // If no more active sessions, clean up UI
-    if (sessionTrackers.size === 0) {
-      cleanup();
-    }
-  }
-
-  /**
-   * Cleans up stale message entries to prevent memory leaks
-   * Messages that never complete (crash, cancel, disconnect) would otherwise leak forever
-   * @param {number} now - Current timestamp
-   */
-  let lastCleanupTime = 0;
-
-  function cleanupStaleMessages(now: number): void {
-    // Only run cleanup periodically to avoid performance impact
-    if (now - lastCleanupTime < CLEANUP_INTERVAL_MS) {
+    messageRoles.delete(sessionId);
+    sessionAgents.delete(sessionId);
+    if (sessions.size > 0) {
       return;
     }
-    lastCleanupTime = now;
-
-    let cleanedCount = 0;
-    for (const [sessionId, sessionState] of sessionTrackers) {
-      const tokenCache = messageTokenCache.get(sessionId);
-      const roleCache = messageRoleCache.get(sessionId);
-      const sessionCache = partTextCache.get(sessionId);
-
-      // Collect keys to delete first to avoid mutation during iteration
-      const keysToDelete: string[] = [];
-      for (const [key, messageTracker] of sessionState.messageTrackers) {
-        if (
-          messageTracker.lastUpdated > 0 &&
-          now - messageTracker.lastUpdated > MAX_MESSAGE_AGE_MS
-        ) {
-          keysToDelete.push(key);
-        }
-      }
-
-      // Now delete by key
-      for (const key of keysToDelete) {
-        const messageTracker = sessionState.messageTrackers.get(key);
-        if (messageTracker) {
-          sessionState.messageTrackers.delete(key);
-          const messageId = messageTracker.messageId;
-          tokenCache?.delete(messageId);
-          roleCache?.delete(messageId);
-          if (sessionCache) {
-            for (const cacheKey of sessionCache.keys()) {
-              if (cacheKey.startsWith(`${messageId}:`)) {
-                sessionCache.delete(cacheKey);
-              }
-            }
-          }
-          cleanedCount++;
-        }
-      }
-
-      // Reset aggregate if map is empty after cleanup
-      if (sessionState.messageTrackers.size === 0) {
-        sessionState.aggregate.reset();
-        sessionState.aggregateFirstTokenAt = null;
-      }
+    // Nothing is running any more: the next session to stream is a new main chat.
+    for (const pending of [...displayTimers.keys()]) {
+      clearDisplayTimer(pending);
     }
-
-    if (cleanedCount > 0) {
-      logger.debug(`[TpsMeter] Cleaned up ${cleanedCount} stale message entries`);
-    }
+    partTextCache.clear();
+    messageRoles.clear();
+    messageAgents.clear();
+    sessionAgents.clear();
+    primarySessionId = null;
+    ui.clear();
   }
 
-  // Return plugin event handlers
   return {
-    event: async ({ event }: { event: MessageEvent }): Promise<void> => {
+    event: async ({ event }) => {
       try {
         switch (event.type) {
           case "message.part.updated":
           case "message.part.delta":
-            handleMessagePartUpdated(event);
+            handlePart(event.properties);
             break;
-
           case "message.updated":
-            handleMessageUpdated(event);
+            if (event.properties.info) {
+              handleMessage(event.properties.info);
+            }
             break;
-
           case "session.idle":
-            handleSessionIdle(event);
-            break;
-
-          default:
-            // Unknown event type, ignore
+            handleIdle(event.properties.sessionID || "default");
             break;
         }
       } catch (error) {
-        logger.error(
-          "[TpsMeter] Error handling event:",
-          error instanceof Error ? error.message : String(error)
-        );
+        logger.error("[TpsMeter] Error handling event:", String(error));
       }
     },
   };
 }
 
 /**
- * Dual-host server entry.
+ * Dual-host entry.
  *
- * Exported as an OBJECT, not a bare function. v2 validates the default export against a
- * schema that requires an object and rejects a callable with
- * `SchemaError(Expected object at ["default"])`, so the older v1 bare-function style cannot
- * load there. v1's own `PluginModule` is `{ id?, server }`, so one object satisfies both:
- * v1 reads `server`, v2 reads `setup`, and each ignores the other's key.
+ * An OBJECT, not a bare function: v2 validates the default export against a schema that requires
+ * an object and rejects a callable with `SchemaError(Expected object at ["default"])`. v1's own
+ * `PluginModule` is `{ id?, server }`, so one object satisfies both: v1 reads `server`, v2 reads
+ * `setup`, and each ignores the other's key.
  *
- * `setup` dispatches on the context it receives: v2's TUI process loads a package's ROOT
- * export, so this same module is asked to be the TUI plugin there and the server plugin in
- * the service. See src/v2/dispatch.ts.
+ * `setup` acts on the context it receives: v2's TUI process loads a package's ROOT export, so
+ * this same module is the TUI plugin there and an empty server plugin in the service.
  */
-type DualHostServerModule = {
+const plugin: {
   id: string;
   server: typeof TpsMeterPlugin;
-  setup: (ctx: V2ServerContext | V2TuiContext) => Promise<V2Cleanup | void>;
-};
-
-const plugin: DualHostServerModule = {
+  setup: (ctx: unknown) => Promise<V2Cleanup | void>;
+} = {
   id: "opencode-tps-meter",
   server: TpsMeterPlugin,
   setup: setupV2,
@@ -1003,20 +434,20 @@ const plugin: DualHostServerModule = {
 
 export default plugin;
 
-// Export types only - no helper functions to avoid OpenCode trying to load them as plugins
+// Types only: OpenCode would try to load an exported helper function as a plugin.
 export type {
-  BufferEntry,
-  TPSTrackerOptions,
-  TPSTracker,
-  UIManager,
-  TokenCounter,
-  Config,
-  OpenCodeClient,
-  DisplayState,
   AgentDisplayState,
   AgentIdentity,
-  PluginContext,
+  BufferEntry,
+  Config,
+  DisplayState,
   Logger,
   MessageEvent,
+  OpenCodeClient,
+  PluginContext,
   PluginHandlers,
+  TokenCounter,
+  TPSTracker,
+  TPSTrackerOptions,
+  UIManager,
 } from "./types.js";

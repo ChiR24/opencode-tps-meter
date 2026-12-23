@@ -2,7 +2,12 @@ import type { TuiPlugin, TuiPluginApi, TuiPluginModule } from "@opencode-ai/plug
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { agentNameFromMessage } from "./agentName.js";
 import { correctedAverage, createTracker } from "./tracker.js";
-import { createTokenizer, createIncrementalCounter, type IncrementalCounter } from "./tokenCounter.js";
+import {
+  createIncrementalCounter,
+  createTokenizer,
+  tokenizerFor,
+  type IncrementalCounter,
+} from "./tokenCounter.js";
 import { defaultConfig, loadConfigSync } from "./config.js";
 import {
   AGGREGATE_TICK_INTERVAL_MS,
@@ -14,7 +19,7 @@ import {
   STALL_REPUBLISH_MS,
   TOOL_CALL_FINISH_REASON,
 } from "./constants.js";
-import { extremeTpsColor, formatMeterText } from "./format.js";
+import { extremeTpsColor, formatMeterText, speedTier } from "./format.js";
 import type { Config } from "./types.js";
 import {
   aggregateReading,
@@ -112,22 +117,20 @@ function colorForSnapshot(
   config: Config,
   reading: { readonly active: boolean; readonly instantTps: number }
 ) {
-  if (!reading.active) {
-    return theme.textMuted;
+  switch (speedTier(config, reading)) {
+    case "idle":
+      return theme.textMuted;
+    case "plain":
+      return theme.text;
+    case "slow":
+      return theme.error;
+    case "medium":
+      return theme.warning;
+    case "fast":
+      return theme.success;
+    case "extreme":
+      return extremeTpsColor(theme.text);
   }
-  if (!config.enableColorCoding) {
-    return theme.text;
-  }
-  if (reading.instantTps < config.slowTpsThreshold) {
-    return theme.error;
-  }
-  if (reading.instantTps > config.extremeTpsThreshold) {
-    return extremeTpsColor(theme.text);
-  }
-  if (reading.instantTps > config.fastTpsThreshold) {
-    return theme.success;
-  }
-  return theme.warning;
 }
 
 function MeterView(props: {
@@ -226,12 +229,7 @@ const tui: TuiPlugin = async (api) => {
     return;
   }
 
-  const tokenizerAlgorithm =
-    config.fallbackTokenHeuristic === "words_div_0_75"
-      ? "word"
-      : config.fallbackTokenHeuristic === "chars_div_3"
-        ? "code"
-        : "heuristic";
+  const tokenizerAlgorithm = tokenizerFor(config);
   const tokenizer = createTokenizer(tokenizerAlgorithm);
   const [snapshots, setSnapshots] = createSignal(new Map<string, TuiSnapshot>());
   const sessions = new Map<string, SessionState>();
@@ -370,7 +368,7 @@ const tui: TuiPlugin = async (api) => {
       return state;
     }
     state = {
-      tracker: createTracker({ sessionId, rollingWindowMs: config.rollingWindowMs }),
+      tracker: createTracker({ rollingWindowMs: config.rollingWindowMs }),
       firstTokenAt: null,
       lastTokenAt: null,
       lastPublishedAt: 0,
@@ -862,19 +860,19 @@ const tui: TuiPlugin = async (api) => {
 
   disposers.push(api.event.on("message.part.updated", (event) => {
     const part = event.properties.part;
-    if (!COUNTABLE_PART_TYPES.has(part.type)) {
+    if (part.type === "tool" && (part.state.status === "pending" || part.state.status === "running")) {
+      // The model is writing a tool call, which v1 does not stream, or waiting for the tool.
+      // Freeze the reading at its average, or it would decay to 0.0 and turn red meanwhile.
+      // Later output makes it live again.
+      clearStallTimer(event.properties.sessionID);
+      clearPublishTimer(event.properties.sessionID);
+      persistIdleSnapshot(event.properties.sessionID);
       return;
     }
-
-    const text = (() => {
-      switch (part.type) {
-        case "text":
-        case "reasoning":
-          return part.text;
-        default:
-          return "";
-      }
-    })();
+    if (part.type !== "text" && part.type !== "reasoning") {
+      return;
+    }
+    const { text } = part;
 
     const sessionCache = getPartTextCache(event.properties.sessionID);
 

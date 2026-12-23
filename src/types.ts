@@ -43,8 +43,6 @@ export interface Config {
   /** Whether to show time to first token in the footer (default: false) */
   showTtft: boolean;
 
-  /** Display format style (default: 'compact') */
-  format: 'compact' | 'verbose' | 'minimal';
 
   /** Minimum TPS value to display (default: 0) */
   minVisibleTPS: number;
@@ -148,49 +146,6 @@ export interface OpenCodeClient {
 }
 
 /**
- * Tool state structures for tool parts
- */
-export interface ToolStateBase {
-  status: string;
-  input?: Record<string, unknown>;
-  raw?: string;
-  title?: string;
-  metadata?: Record<string, unknown>;
-  time?: {
-    start: number;
-    end?: number;
-  };
-  output?: string;
-  error?: string;
-}
-
-export interface ToolStateCompleted extends ToolStateBase {
-  status: "completed";
-  output: string;
-}
-
-export interface ToolStateError extends ToolStateBase {
-  status: "error";
-  error: string;
-}
-
-export type ToolState = ToolStateBase | ToolStateCompleted | ToolStateError;
-
-export interface FilePartSourceText {
-  value: string;
-  start: number;
-  end: number;
-}
-
-export interface FilePartSource {
-  type: "file" | "symbol" | "resource";
-  text?: FilePartSourceText;
-  path?: string;
-  name?: string;
-  uri?: string;
-}
-
-/**
  * Agent identity metadata for primary and sub-agents
  */
 export interface AgentIdentity {
@@ -200,6 +155,7 @@ export interface AgentIdentity {
   description?: string;
 }
 
+/** A message part. Only text and reasoning are counted. */
 export interface Part {
   id: string;
   sessionID: string;
@@ -207,23 +163,6 @@ export interface Part {
   type: string;
   text?: string;
   reasoning?: string;
-  prompt?: string;
-  description?: string;
-  command?: string;
-  source?: FilePartSource;
-  filename?: string;
-  url?: string;
-  state?: ToolState;
-  snapshot?: string;
-  reason?: string;
-  files?: Array<string>;
-  name?: string;
-  error?: unknown;
-  auto?: boolean;
-  metadata?: Record<string, unknown>;
-  agent?: AgentIdentity;
-  agentId?: string;
-  agentType?: string;
 }
 
 /**
@@ -363,8 +302,6 @@ export interface AgentDisplayState {
  * @interface TPSTrackerOptions
  */
 export interface TPSTrackerOptions {
-  /** Optional session identifier */
-  sessionId?: string;
   /** Optional rolling window duration in milliseconds */
   rollingWindowMs?: number;
 }
@@ -407,16 +344,8 @@ export interface TPSTracker {
   getTotalTokens(): number;
   /** Generation span covered so far, in the caller's clock */
   getElapsedMs(): number;
-  /** Gets the optional session ID */
-  getSessionId(): string | undefined;
   /** Resets all tracking data */
   reset(): void;
-  /** Gets the current number of entries in the buffer */
-  getBufferSize(): number;
-  /** Gets the maximum buffer size */
-  getMaxBufferSize(): number;
-  /** Gets the rolling window duration in milliseconds */
-  getWindowMs(): number;
 }
 
 /**
@@ -431,8 +360,7 @@ export interface UIManager {
     avgTps: number,
     totalTokens: number,
     elapsedMs: number,
-    agents?: AgentDisplayState[],
-    cache?: TokenCacheInfo
+    agents?: AgentDisplayState[]
   ): void;
   /** Displays final statistics immediately */
   showFinalStats(
@@ -443,6 +371,4 @@ export interface UIManager {
   ): void;
   /** Clears the display and cleans up resources */
   clear(): void;
-  /** Changes the update interval for display throttling */
-  setUpdateInterval(ms: number): void;
 }

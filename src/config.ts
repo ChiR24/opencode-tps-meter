@@ -21,6 +21,8 @@ import {
   DEFAULT_FAST_TPS_THRESHOLD,
 } from "./constants.js";
 
+const HEURISTICS: readonly string[] = ["chars_div_4", "chars_div_3", "words_div_0_75"];
+
 /**
  * Default configuration values
  * Used when no config file is found or values are missing
@@ -39,7 +41,6 @@ export const defaultConfig: Config = {
   showElapsed: false,
   showCacheHit: true,
   showTtft: false,
-  format: "compact",
   minVisibleTPS: 0,
   fallbackTokenHeuristic: "chars_div_4",
   enableColorCoding: false,
@@ -98,7 +99,7 @@ function clamp(value: number, min: number, max: number): number {
  * @param {Config} defaults - Default configuration values
  * @returns {Config} - Merged configuration with defaults
  */
-function mergeConfig(partial: Partial<Config>, defaults: Config): Config {
+export function mergeConfig(partial: Partial<Config>, defaults: Config): Config {
   // Validate and clamp numeric values with bounds
   const updateIntervalMs = isNumber(partial.updateIntervalMs)
     ? clamp(partial.updateIntervalMs, 10, 5000)
@@ -165,17 +166,10 @@ function mergeConfig(partial: Partial<Config>, defaults: Config): Config {
     showTtft: isBoolean(partial.showTtft)
       ? partial.showTtft
       : defaults.showTtft,
-    format:
-      isString(partial.format) &&
-      ["compact", "verbose", "minimal"].includes(partial.format)
-        ? partial.format
-        : defaults.format,
     minVisibleTPS,
     fallbackTokenHeuristic:
       isString(partial.fallbackTokenHeuristic) &&
-      ["chars_div_4", "chars_div_3", "words_div_0_75"].includes(
-        partial.fallbackTokenHeuristic
-      )
+      HEURISTICS.includes(partial.fallbackTokenHeuristic)
         ? partial.fallbackTokenHeuristic
         : defaults.fallbackTokenHeuristic,
     enableColorCoding: isBoolean(partial.enableColorCoding)
@@ -216,121 +210,52 @@ function loadConfigFile(filePath: string): Partial<Config> | null {
   }
 }
 
+/** Which setting each environment variable sets, and how its text is read. */
+const ENV_SETTINGS: ReadonlyArray<
+  readonly [variable: string, setting: keyof Config, kind: "boolean" | "number" | readonly string[]]
+> = [
+  ["TPS_METER_ENABLED", "enabled", "boolean"],
+  ["TPS_METER_TOAST_FALLBACK", "toastFallback", "boolean"],
+  ["TPS_METER_UPDATE_INTERVAL_MS", "updateIntervalMs", "number"],
+  ["TPS_METER_INITIAL_DISPLAY_DELAY_MS", "initialDisplayDelayMs", "number"],
+  ["TPS_METER_ROLLING_WINDOW_MS", "rollingWindowMs", "number"],
+  ["TPS_METER_SHOW_AVERAGE", "showAverage", "boolean"],
+  ["TPS_METER_SHOW_INSTANT", "showInstant", "boolean"],
+  ["TPS_METER_SHOW_TOTAL_TOKENS", "showTotalTokens", "boolean"],
+  ["TPS_METER_SHOW_ELAPSED", "showElapsed", "boolean"],
+  ["TPS_METER_SHOW_CACHE_HIT", "showCacheHit", "boolean"],
+  ["TPS_METER_SHOW_TTFT", "showTtft", "boolean"],
+  ["TPS_METER_MIN_VISIBLE_TPS", "minVisibleTPS", "number"],
+  ["TPS_METER_FALLBACK_HEURISTIC", "fallbackTokenHeuristic", HEURISTICS],
+  ["TPS_METER_ENABLE_COLOR_CODING", "enableColorCoding", "boolean"],
+  ["TPS_METER_SLOW_TPS_THRESHOLD", "slowTpsThreshold", "number"],
+  ["TPS_METER_FAST_TPS_THRESHOLD", "fastTpsThreshold", "number"],
+  ["TPS_METER_EXTREME_TPS_THRESHOLD", "extremeTpsThreshold", "number"],
+];
+
 /**
- * Loads configuration from environment variables
- * Environment variables take precedence over config files
- *
- * Supported environment variables:
- * - TPS_METER_ENABLED (boolean: true/false)
- * - TPS_METER_TOAST_FALLBACK (boolean: true/false)
- * - TPS_METER_UPDATE_INTERVAL_MS (number)
- * - TPS_METER_INITIAL_DISPLAY_DELAY_MS (number)
- * - TPS_METER_ROLLING_WINDOW_MS (number)
- * - TPS_METER_SHOW_AVERAGE (boolean)
- * - TPS_METER_SHOW_INSTANT (boolean)
- * - TPS_METER_SHOW_TOTAL_TOKENS (boolean)
- * - TPS_METER_SHOW_ELAPSED (boolean)
- * - TPS_METER_SHOW_CACHE_HIT (boolean)
- * - TPS_METER_FORMAT (string: compact/verbose/minimal)
- * - TPS_METER_MIN_VISIBLE_TPS (number)
- * - TPS_METER_FALLBACK_HEURISTIC (string: chars_div_4/chars_div_3/words_div_0_75)
- * - TPS_METER_ENABLE_COLOR_CODING (boolean: true/false)
- * - TPS_METER_SLOW_TPS_THRESHOLD (number)
- * - TPS_METER_FAST_TPS_THRESHOLD (number)
- * - TPS_METER_EXTREME_TPS_THRESHOLD (number)
- *
- * @returns {Partial<Config>} - Configuration values from environment
+ * Reads the `TPS_METER_*` environment variables, which take precedence over config files.
+ * Unreadable values are skipped, so they do not hide a valid one from a file.
  */
 function loadEnvConfig(): Partial<Config> {
-  const envConfig: Partial<Config> = {};
-
-  if (process.env.TPS_METER_ENABLED !== undefined) {
-    envConfig.enabled = process.env.TPS_METER_ENABLED === "true";
-  }
-
-  if (process.env.TPS_METER_TOAST_FALLBACK !== undefined) {
-    envConfig.toastFallback = process.env.TPS_METER_TOAST_FALLBACK === "true";
-  }
-
-  if (process.env.TPS_METER_UPDATE_INTERVAL_MS !== undefined) {
-    const val = parseInt(process.env.TPS_METER_UPDATE_INTERVAL_MS, 10);
-    if (!isNaN(val)) envConfig.updateIntervalMs = val;
-  }
-
-  if (process.env.TPS_METER_INITIAL_DISPLAY_DELAY_MS !== undefined) {
-    const val = parseInt(process.env.TPS_METER_INITIAL_DISPLAY_DELAY_MS, 10);
-    if (!isNaN(val)) envConfig.initialDisplayDelayMs = val;
-  }
-
-  if (process.env.TPS_METER_ROLLING_WINDOW_MS !== undefined) {
-    const val = parseInt(process.env.TPS_METER_ROLLING_WINDOW_MS, 10);
-    if (!isNaN(val)) envConfig.rollingWindowMs = val;
-  }
-
-  if (process.env.TPS_METER_SHOW_AVERAGE !== undefined) {
-    envConfig.showAverage = process.env.TPS_METER_SHOW_AVERAGE === "true";
-  }
-
-  if (process.env.TPS_METER_SHOW_INSTANT !== undefined) {
-    envConfig.showInstant = process.env.TPS_METER_SHOW_INSTANT === "true";
-  }
-
-  if (process.env.TPS_METER_SHOW_TOTAL_TOKENS !== undefined) {
-    envConfig.showTotalTokens =
-      process.env.TPS_METER_SHOW_TOTAL_TOKENS === "true";
-  }
-
-  if (process.env.TPS_METER_SHOW_ELAPSED !== undefined) {
-    envConfig.showElapsed = process.env.TPS_METER_SHOW_ELAPSED === "true";
-  }
-
-  if (process.env.TPS_METER_SHOW_CACHE_HIT !== undefined) {
-    envConfig.showCacheHit = process.env.TPS_METER_SHOW_CACHE_HIT === "true";
-  }
-
-  if (process.env.TPS_METER_SHOW_TTFT !== undefined) {
-    envConfig.showTtft = process.env.TPS_METER_SHOW_TTFT === "true";
-  }
-
-  if (process.env.TPS_METER_FORMAT !== undefined) {
-    const val = process.env.TPS_METER_FORMAT;
-    if (["compact", "verbose", "minimal"].includes(val)) {
-      envConfig.format = val as Config["format"];
+  const envConfig: Record<string, unknown> = {};
+  for (const [variable, setting, kind] of ENV_SETTINGS) {
+    const text = process.env[variable];
+    if (text === undefined) {
+      continue;
+    }
+    if (kind === "boolean") {
+      envConfig[setting] = text === "true";
+    } else if (kind === "number") {
+      const value = parseFloat(text);
+      if (!isNaN(value)) {
+        envConfig[setting] = value;
+      }
+    } else if (kind.includes(text)) {
+      envConfig[setting] = text;
     }
   }
-
-  if (process.env.TPS_METER_MIN_VISIBLE_TPS !== undefined) {
-    const val = parseFloat(process.env.TPS_METER_MIN_VISIBLE_TPS);
-    if (!isNaN(val)) envConfig.minVisibleTPS = val;
-  }
-
-  if (process.env.TPS_METER_FALLBACK_HEURISTIC !== undefined) {
-    const val = process.env.TPS_METER_FALLBACK_HEURISTIC;
-    if (["chars_div_4", "chars_div_3", "words_div_0_75"].includes(val)) {
-      envConfig.fallbackTokenHeuristic = val as Config["fallbackTokenHeuristic"];
-    }
-  }
-
-  if (process.env.TPS_METER_ENABLE_COLOR_CODING !== undefined) {
-    envConfig.enableColorCoding = process.env.TPS_METER_ENABLE_COLOR_CODING === "true";
-  }
-
-  if (process.env.TPS_METER_SLOW_TPS_THRESHOLD !== undefined) {
-    const val = parseFloat(process.env.TPS_METER_SLOW_TPS_THRESHOLD);
-    if (!isNaN(val)) envConfig.slowTpsThreshold = val;
-  }
-
-  if (process.env.TPS_METER_FAST_TPS_THRESHOLD !== undefined) {
-    const val = parseFloat(process.env.TPS_METER_FAST_TPS_THRESHOLD);
-    if (!isNaN(val)) envConfig.fastTpsThreshold = val;
-  }
-
-  if (process.env.TPS_METER_EXTREME_TPS_THRESHOLD !== undefined) {
-    const val = parseFloat(process.env.TPS_METER_EXTREME_TPS_THRESHOLD);
-    if (!isNaN(val)) envConfig.extremeTpsThreshold = val;
-  }
-
-  return envConfig;
+  return envConfig as Partial<Config>;
 }
 
 /**
@@ -390,15 +315,3 @@ export function loadConfigSync(overrides?: Partial<Config>): Config {
   // Merge with defaults and return
   return mergeConfig(mergedConfig, defaultConfig);
 }
-
-/**
- * Exports default config for external access
- * @deprecated Use loadConfigSync() to get resolved configuration
- */
-export { defaultConfig as config };
-
-/**
- * Backwards-compatible alias for loadConfigSync
- * @deprecated Use loadConfigSync() instead
- */
-export { loadConfigSync as loadConfig };

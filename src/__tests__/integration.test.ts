@@ -244,6 +244,29 @@ describe("OpenCode TPS Meter - Integration Tests", () => {
       expect(context.mockClient.toastCalls).toHaveLength(0);
     });
 
+    it("counts streamed text once when a status update arrives mid-reply", async () => {
+      const context = createMockContext();
+      const handlers = TpsMeterPlugin(context);
+      const ids = ["mid-update-session", "mid-update-message"] as const;
+      const send = (event: MessageEvent) => handlers.event!({ event });
+      const fullPart = (text: string): MessageEvent => ({
+        type: "message.part.updated",
+        properties: {
+          part: { id: "part-1", sessionID: ids[0], messageID: ids[1], type: "text", text },
+        },
+      });
+
+      await send(createMessageUpdatedEvent(...ids, "streaming"));
+      await send(fullPart("abcd".repeat(100)));
+      await send(createMessageUpdatedEvent(...ids, "streaming"));
+      await delay(60);
+      await send(fullPart("abcd".repeat(110)));
+
+      // 100 tokens, then 10 more; not the whole 110 a second time.
+      const added = context.logger.logs.map((log) => /\+(\d+) tokens/.exec(log)?.[1]).filter(Boolean);
+      expect(added).toEqual(["100", "10"]);
+    });
+
     it("should simulate a complete OpenCode session with streaming and completion", async () => {
       const context = createMockContext();
       const handlers = TpsMeterPlugin(context);

@@ -14,8 +14,15 @@
 /** Default startup stabilization delay (ms) before displaying live TPS */
 export const DEFAULT_INITIAL_DISPLAY_DELAY_MS = 10;
 
-/** Default rolling window duration for TPS calculation (ms) */
-export const DEFAULT_ROLLING_WINDOW_MS = 1000;
+/**
+ * Default averaging window of the live rate (ms).
+ *
+ * This is the meter's one real delay: the reading trails a change of speed by half the window,
+ * while v2 delivers text within ~10ms of its 100ms flush. Replayed over 2,000 live chunks, 500
+ * came closest to the true speed. Longer trails it, and shorter mostly shows the noise of single
+ * chunks: at 300 the color tier changed twice as often, at 200 five times.
+ */
+export const DEFAULT_ROLLING_WINDOW_MS = 500;
 
 /**
  * Maximum chunks kept for the rolling window. Past this the oldest two are merged, so a
@@ -99,9 +106,10 @@ export const MAX_MESSAGE_AGE_MS = 5 * 60 * 1000;
  *
  * A swept session keeps its last reading so the meter does not blank out — v1 kept readings
  * indefinitely, and erasing one reads as the meter "forgetting". The reading is a handful of
- * numbers, so retaining many is cheap; this only bounds pathological session churn.
+ * numbers, so retaining many is cheap; this only bounds pathological session churn. Every
+ * subagent is a session of its own, so a low cap would blank the chat on screen after a busy day.
  */
-export const MAX_RETAINED_SNAPSHOTS = 64;
+export const MAX_RETAINED_SNAPSHOTS = 512;
 
 /**
  * Maximum sessions the v1 TUI remembers parent links, agent names and spawn times for.
